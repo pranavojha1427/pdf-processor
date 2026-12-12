@@ -214,5 +214,12 @@ def get_capabilities(refresh: bool = False) -> dict[str, Any]:
             "blob_relay": blob_relay_available(),
             "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
         },
-        "ai_tools_status": "on_hold",
+        "ai": {
+            "providers": ["auto", "gemini", "groq"],
+            "server_keys": {
+                "groq": bool((os.getenv("GROQ_API_KEY") or "").strip()),
+                "gemini": bool((os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()),
+            },
+        },
+        "ai_tools_status": "ready",
     }

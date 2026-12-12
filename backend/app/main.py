@@ -24,7 +24,7 @@ from .core.storage import (
     sanitize_filename,
     set_blob_stage,
 )
-from .routers import convert, edit, images, optimize_ocr, organize, security, share, system
+from .routers import ai, convert, edit, images, optimize_ocr, organize, security, share, system
 
 
 async def _periodic_cleanup() -> None:
@@ -122,6 +122,7 @@ app.add_middleware(
 
 for _router in (
     system.router,
+    ai.router,
     organize.router,
     optimize_ocr.router,
     images.router,

@@ -328,12 +328,78 @@ export async function postFormForDownload(endpoint, formData, { timeoutMs = 2600
   };
 }
 
-export async function postFormJson(endpoint, formData, { onProgress = null } = {}) {
+export async function postFormJson(endpoint, formData, { onProgress = null, extraHeaders = {} } = {}) {
   const prep = await prepareFormSubmission(formData, onProgress);
-  const res = await fetch(endpoint, { method: "POST", body: prep.body, headers: prep.headers });
+  const res = await fetch(endpoint, {
+    method: "POST",
+    body: prep.body,
+    headers: { ...prep.headers, ...extraHeaders },
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
   return data;
+}
+
+const AI_SETTINGS_STORAGE_KEY = "freepdf_ai_settings_v1";
+
+export function getAiSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(AI_SETTINGS_STORAGE_KEY) || "{}");
+    return {
+      provider: raw.provider || "auto",
+      groqKey: raw.groqKey || "",
+      geminiKey: raw.geminiKey || "",
+    };
+  } catch {
+    return { provider: "auto", groqKey: "", geminiKey: "" };
+  }
+}
+
+export function saveAiSettings({ provider, groqKey, geminiKey }) {
+  const next = {
+    provider: provider || "auto",
+    groqKey: String(groqKey || "").trim(),
+    geminiKey: String(geminiKey || "").trim(),
+  };
+  try {
+    localStorage.setItem(AI_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+  } catch {}
+  return next;
+}
+
+export async function postAiAnalyze(formData, { onProgress = null, groqKey = "", geminiKey = "" } = {}) {
+  const settings = getAiSettings();
+  const gk = String(groqKey || settings.groqKey || "").trim();
+  const mk = String(geminiKey || settings.geminiKey || "").trim();
+  const extraHeaders = {};
+  if (gk) extraHeaders["X-Groq-Key"] = gk;
+  if (mk) extraHeaders["X-Gemini-Key"] = mk;
+  return postFormJson("/api/ai/analyze", formData, { onProgress, extraHeaders });
+}
+
+export async function postAiExport({ analysis, format, filenameStem }) {
+  const res = await fetch("/api/ai/export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ analysis, format, filename_stem: filenameStem }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Export failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get("content-disposition") || "";
+  let filename = `ai_export.${format === "pdfa" ? "pdf" : format}`;
+  const m = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+  if (m && m[1]) filename = decodeURIComponent(m[1]);
+  return {
+    blob,
+    filename,
+    headers: {
+      engine: res.headers.get("X-Engine"),
+      conformance: res.headers.get("X-Conformance"),
+    },
+  };
 }
 
 export async function createPreviewSession(file, password = "") {

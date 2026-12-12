@@ -75,7 +75,7 @@ export function renderDashboard(root, capabilities, navigate) {
         <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>
         </svg>
-        <input id="tool-search" class="search-input" type="search" placeholder="Search all 50 PDF tools (e.g. redact, ocr, word, merge, sign)..." />
+        <input id="tool-search" class="search-input" type="search" placeholder="Search all ${ALL_TOOLS.length} PDF tools (e.g. concept ai, groq, gemini, redact, ocr, word)..." />
       </div>
 
       <label class="quick-drop-bar" id="quick-drop-bar">

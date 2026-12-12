@@ -1,5 +1,6 @@
 import { escapeHtml, fetchCapabilities } from "./api.js";
 import { findToolBySlug } from "./catalog.js";
+import { renderAiWorkspace } from "./workspaces/ai_workspace.js";
 import { renderDashboard } from "./workspaces/dashboard.js";
 import { renderOrganizeWorkspace } from "./workspaces/organize.js";
 import { renderPipelineWorkspace } from "./workspaces/pipeline.js";
@@ -55,6 +56,11 @@ function openCapabilitiesModal() {
   modalBody.innerHTML = `
     ${row("PyMuPDF + OpenCV + ReportLab + Cryptography", true, "Built-in core PDF, redaction, compression, signing & scanner engines")}
     ${row("ISO PDF/A Archival Builder (Built-in)", true, "sRGB ICC OutputIntent, XMP metadata, font subsetting & flattened forms")}
+    ${row("AI Vision & Concept Engine (Groq + Gemini)", true, (() => {
+      const sk = capabilities?.ai?.server_keys || {};
+      const ready = [sk.gemini ? "Gemini server key" : "", sk.groq ? "Groq server key" : ""].filter(Boolean);
+      return ready.length ? `${ready.join(" + ")} configured (plus browser key option)` : "Groq & Gemini Vision ready (add free key in any AI tool)";
+    })())}
     ${row("Large-File Engine (Up to " + (rt.max_upload_mb || 150) + " MB)", true, rt.blob_relay ? "Browser pdf.js/pdf-lib + Encrypted Private Cloud Relay active" : "Direct server streaming + in-browser pdf.js/pdf-lib")}
     ${row("Microsoft Office COM (Word / Excel / PPT)", hasAnyOffice, hasAnyOffice ? `Exact native Office rendering (${["word", "excel", "powerpoint"].filter((k) => mo[k]).join(", ")})` : "Uses LibreOffice or Chrome HTML fallback")}
     ${row("Headless Chrome / Edge", capabilities?.browsers?.headless_pdf, capabilities?.browsers?.path || "Required for HTML/EPUB/CSV -> PDF")}
@@ -104,6 +110,8 @@ async function renderRoute() {
       activeCleanup = renderScannerWorkspace(appRoot, tool, capabilities, navigate);
     } else if (tool.workspace === "share_sign") {
       activeCleanup = renderShareOrRequestSignWorkspace(appRoot, tool, capabilities, navigate);
+    } else if (tool.workspace === "ai") {
+      activeCleanup = renderAiWorkspace(appRoot, tool, capabilities, navigate);
     } else {
       renderDashboard(appRoot, capabilities, navigate);
     }

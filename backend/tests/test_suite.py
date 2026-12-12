@@ -214,7 +214,8 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
         c = self.client.get("/api/capabilities")
         self.assertEqual(c.status_code, 200)
         caps = c.json()
-        self.assertEqual(caps["ai_tools_status"], "on_hold")
+        self.assertEqual(caps["ai_tools_status"], "ready")
+        self.assertIn("ai", caps)
         self.assertTrue(caps["browsers"]["headless_pdf"])
 
     def test_02_preview_inspect_and_search(self) -> None:
@@ -821,6 +822,127 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
                 os.environ.pop("BLOB_READ_WRITE_TOKEN", None)
             else:
                 os.environ["BLOB_READ_WRITE_TOKEN"] = prev_tok
+
+    def test_12_ai_concept_groq_gemini_and_exports(self) -> None:
+        import os
+        from unittest.mock import patch
+        import httpx
+        from pptx import Presentation as PptxReader
+        from backend.app.services.ai_engine import resolve_ai_candidates
+
+        # 1. AI status & credential resolution checks
+        st = self.client.get("/api/ai/status")
+        self.assertEqual(st.status_code, 200)
+        st_data = st.json()
+        self.assertIn("groq", st_data["providers"])
+        self.assertIn("gemini", st_data["providers"])
+
+        cands = resolve_ai_candidates("auto", groq_key="gsk_demo", gemini_key="AIza_demo")
+        self.assertEqual(cands[0][0], "gemini")
+        self.assertEqual(cands[1][0], "groq")
+        self.assertEqual(resolve_ai_candidates("groq", groq_key="gsk_demo", gemini_key="AIza_demo"), [("groq", "gsk_demo")])
+
+        # Missing API key returns clear 403 error
+        prev_gk = os.environ.pop("GROQ_API_KEY", None)
+        prev_mk = os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            r_no_key = self.client.post(
+                "/api/ai/analyze",
+                files=[("files", ("note.png", self.png_bytes, "image/png"))],
+                data={"task": "concept", "provider": "groq"},
+            )
+            self.assertEqual(r_no_key.status_code, 403)
+        finally:
+            if prev_gk is not None:
+                os.environ["GROQ_API_KEY"] = prev_gk
+            if prev_mk is not None:
+                os.environ["GEMINI_API_KEY"] = prev_mk
+
+        # 2. Mock Groq Vision + Text completion and test full Concept + Multi-format Export pipeline
+        concept_json = {
+            "title": "Fourier Transform Fundamentals",
+            "subtitle": "Handwritten Lecture Notes Conversion",
+            "subject_area": "Signal Processing",
+            "overview": "Explains time-to-frequency decomposition for continuous signals.",
+            "sections": [
+                {
+                    "heading": "Continuous Fourier Transform",
+                    "explanation": "Maps f(t) to frequency spectrum F(w).",
+                    "key_points": ["Orthogonal complex exponentials", "Parseval energy theorem"],
+                    "formulas": ["F(w) = integral f(t) exp(-iwt) dt"],
+                }
+            ],
+            "tables": [
+                {"title": "Transform Pairs", "headers": ["Time", "Frequency"], "rows": [["delta(t)", "1"], ["1", "2pi delta(w)"]]}
+            ],
+            "takeaways": ["Converts convolution into multiplication"],
+        }
+
+        async def fake_post(self_client, url, headers=None, json=None, **kwargs):
+            model = (json or {}).get("model", "")
+            msgs = (json or {}).get("messages", [])
+            has_img = any(
+                isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+                for m in msgs
+            )
+            body_text = "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt" if has_img else __import__("json").dumps(concept_json)
+            req = httpx.Request("POST", url)
+            return httpx.Response(200, request=req, json={"model": model, "choices": [{"message": {"content": body_text}}]})
+
+        with patch("httpx.AsyncClient.post", new=fake_post):
+            r_an = self.client.post(
+                "/api/ai/analyze",
+                files=[("files", ("notes.png", self.png_bytes, "image/png"))],
+                data={"task": "concept", "provider": "groq"},
+                headers={"X-Groq-Key": "gsk_mock_valid"},
+            )
+            self.assertEqual(r_an.status_code, 200, r_an.text)
+            payload = r_an.json()
+            self.assertEqual(payload["provider"], "groq")
+            self.assertEqual(payload["analysis"]["title"], "Fourier Transform Fundamentals")
+            self.assertEqual(payload["vision_pages_processed"], 1)
+
+            # Test multi-turn Chat using cached_pages_json
+            r_chat = self.client.post(
+                "/api/ai/analyze",
+                data={
+                    "task": "chat",
+                    "provider": "gemini",
+                    "question": "What is the Fourier transform?",
+                    "cached_pages_json": json.dumps(payload["pages"]),
+                },
+                headers={"X-Gemini-Key": "AIza_mock_valid"},
+            )
+            self.assertEqual(r_chat.status_code, 200, r_chat.text)
+            self.assertEqual(r_chat.json()["provider"], "gemini")
+
+        # 3. Export structured analysis cleanly to ALL target formats: PDF, DOCX, PPTX, PDF/A, XLSX, MD
+        for fmt in ("pdf", "docx", "pptx", "pdfa", "xlsx", "md"):
+            r_exp = self.client.post(
+                "/api/ai/export",
+                json={"analysis": concept_json, "format": fmt, "filename_stem": "fourier_notes"},
+            )
+            self.assertEqual(r_exp.status_code, 200, f"Export failed for {fmt}: {r_exp.text}")
+            if fmt in ("pdf", "pdfa"):
+                with pymupdf.open(stream=r_exp.content, filetype="pdf") as d:
+                    self.assertGreater(len(d), 0)
+                    self.assertIn("Fourier Transform", d[0].get_text())
+                    if fmt == "pdfa" and r_exp.headers.get("X-Engine") != "ghostscript":
+                        oi_kind, _ = d.xref_get_key(d.pdf_catalog(), "OutputIntents")
+                        self.assertEqual(oi_kind, "array")
+            elif fmt == "docx":
+                with zipfile.ZipFile(io.BytesIO(r_exp.content)) as zf:
+                    xml = zf.read("word/document.xml").decode("utf-8")
+                    self.assertIn("Fourier Transform Fundamentals", xml)
+                    self.assertIn("<w:tbl>", xml)
+            elif fmt == "pptx":
+                prs = PptxReader(io.BytesIO(r_exp.content))
+                self.assertGreaterEqual(len(prs.slides), 4)
+            elif fmt == "xlsx":
+                with zipfile.ZipFile(io.BytesIO(r_exp.content)) as zf:
+                    self.assertIn("xl/sharedStrings.xml", zf.namelist())
+            elif fmt == "md":
+                self.assertIn("# Fourier Transform Fundamentals", r_exp.text)
 
 
 if __name__ == "__main__":

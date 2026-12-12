@@ -630,11 +630,68 @@ export const TOOL_COLUMNS = [
       {
         title: "AI PDF",
         tools: [
-          { slug: "ai-pdf-assistant", name: "AI PDF Assistant", desc: "AI-powered PDF assistant — coming soon.", onHold: true, color: "#1d4ed8", badgeText: "AI" },
-          { slug: "chat-with-pdf", name: "Chat with PDF", desc: "Interactive Q&A with PDFs — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
-          { slug: "ai-pdf-summarizer", name: "AI PDF Summarizer", desc: "Automatic document summaries — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
-          { slug: "translate-pdf", name: "Translate PDF", desc: "Full-document translation — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
-          { slug: "ai-question-generator", name: "AI Question Generator", desc: "Generate quiz questions from PDFs — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
+          {
+            slug: "ai-concept-converter",
+            name: "Image / Concept AI",
+            desc: "Read handwritten notes, images, or scans via Groq/Gemini Vision, analyze concepts, and export to PDF, Word, PPT, PDF/A, or Excel.",
+            workspace: "ai",
+            mode: "concept",
+            accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff",
+            multiple: true,
+            color: "#1d4ed8",
+            badgeText: "AI+",
+          },
+          {
+            slug: "ai-pdf-assistant",
+            name: "AI PDF Assistant",
+            desc: "Ask custom instructions over any PDF or scan and convert the structured output to PDF, Word, PPT, or PDF/A.",
+            workspace: "ai",
+            mode: "assistant",
+            accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp",
+            multiple: true,
+            color: "#1d4ed8",
+            badgeText: "AI",
+          },
+          {
+            slug: "chat-with-pdf",
+            name: "Chat with PDF",
+            desc: "Interactive multi-turn Q&A with page citations powered by Groq & Google Gemini.",
+            workspace: "ai",
+            mode: "chat",
+            accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp",
+            color: "#1d4ed8",
+            glyph: "ai",
+          },
+          {
+            slug: "ai-pdf-summarizer",
+            name: "AI PDF Summarizer",
+            desc: "Generate executive summaries, study guides, and concept outlines exportable as PDF, Word, PPT, or PDF/A.",
+            workspace: "ai",
+            mode: "summarize",
+            accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp",
+            color: "#1d4ed8",
+            glyph: "ai",
+          },
+          {
+            slug: "translate-pdf",
+            name: "Translate PDF",
+            desc: "Translate PDFs and scans into another language and download as Word, PDF, PPT, or PDF/A.",
+            workspace: "ai",
+            mode: "translate",
+            accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp",
+            color: "#1d4ed8",
+            glyph: "ai",
+          },
+          {
+            slug: "ai-question-generator",
+            name: "AI Question Generator",
+            desc: "Create MCQs, exam questions, and flashcards with answer keys exportable to PDF, Word, PPT, or Excel.",
+            workspace: "ai",
+            mode: "questions",
+            accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp",
+            color: "#1d4ed8",
+            glyph: "ai",
+          },
         ],
       },
       {
@@ -658,7 +715,7 @@ export function findToolBySlug(slug) {
 export function suggestToolsForExtension(filename) {
   const ext = "." + (filename.split(".").pop() || "").toLowerCase();
   if (ext === ".pdf") {
-    return ["compress-pdf", "merge-pdf", "organize-pdf", "edit-pdf", "redact-pdf", "sign-pdf", "pdf-to-word", "pdf-ocr"];
+    return ["compress-pdf", "merge-pdf", "organize-pdf", "edit-pdf", "redact-pdf", "sign-pdf", "pdf-to-word", "pdf-ocr", "ai-concept-converter", "chat-with-pdf"];
   }
   return ALL_TOOLS.filter((t) => !t.onHold && (t.accept || "").split(",").includes(ext)).map((t) => t.slug);
 }
