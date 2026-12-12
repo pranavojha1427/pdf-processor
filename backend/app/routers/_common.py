@@ -3,30 +3,58 @@
 from __future__ import annotations
 
 import mimetypes
+import os
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 
-def file_download(path: Path, download_name: str | None = None, headers: dict[str, str] | None = None) -> FileResponse:
-    """Return a FileResponse with clean MIME type and downloadable filename."""
-    fname = download_name or path.name
+def _guess_media_type(fname: str) -> str:
+    low = fname.lower()
+    if low.endswith(".pdf"):
+        return "application/pdf"
+    if low.endswith(".zip"):
+        return "application/zip"
+    if low.endswith(".docx"):
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if low.endswith(".xlsx"):
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if low.endswith(".pptx"):
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     media_type, _ = mimetypes.guess_type(fname)
-    if fname.lower().endswith(".pdf"):
-        media_type = "application/pdf"
-    elif fname.lower().endswith(".zip"):
-        media_type = "application/zip"
-    elif fname.lower().endswith(".docx"):
-        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    elif fname.lower().endswith(".xlsx"):
-        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    elif fname.lower().endswith(".pptx"):
-        media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    return media_type or "application/octet-stream"
+
+
+def file_download(
+    path: Path,
+    download_name: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> FileResponse | StreamingResponse:
+    """Return a FileResponse or StreamingResponse (streamed for large/cloud downloads)."""
+    fname = download_name or path.name
+    media_type = _guess_media_type(fname)
+    is_cloud = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+    size = path.stat().st_size if path.exists() else 0
+
+    if is_cloud or size > 2_000_000:
+        ascii_name = fname.encode("ascii", "ignore").decode("ascii").replace('"', "") or "download"
+        resp_headers = {
+            **(headers or {}),
+            "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(fname)}",
+        }
+
+        def _iterfile():
+            with path.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    yield chunk
+
+        return StreamingResponse(_iterfile(), media_type=media_type, headers=resp_headers)
 
     return FileResponse(
         path=path,
-        media_type=media_type or "application/octet-stream",
+        media_type=media_type,
         filename=fname,
         headers=headers or {},
     )

@@ -1054,6 +1054,18 @@ body {
 }
 .alert-warn code { color: #fef3c7; }
 
+.alert-info {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(14, 165, 233, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #bae6fd;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+  line-height: 1.45;
+}
+.alert-info code { color: #e0f2fe; }
+
 /* Organize 3D Grid */
 .thumb-grid {
   display: grid;

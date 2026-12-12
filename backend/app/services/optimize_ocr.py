@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -199,21 +200,49 @@ def ocr_pdf(
     with pymupdf.open(pdf_path) as doc:
         # Try Tesseract via PyMuPDF native OCR when installed
         if tesseract_exe:
-            engine_used = "tesseract"
             tess_lang = "eng" if lang.lower().startswith("en") else lang
-            for page in doc:
-                existing = page.get_text("text").strip()
-                if skip_existing_text and len(existing) > 25:
-                    extracted_pages.append(existing)
-                    continue
-                tp = page.get_textpage_ocr(language=tess_lang, dpi=dpi, full=True)
-                extracted_pages.append(page.get_text("text", textpage=tp))
-            doc.save(out_path, garbage=3, deflate=True)
-            return {
-                "engine": engine_used,
-                "pages": len(doc),
-                "text": "\n\n--- Page Break ---\n\n".join(extracted_pages),
-            }
+            tessdata_candidates = [
+                os.getenv("TESSDATA_PREFIX", ""),
+                str(Path(tesseract_exe).parent / "tessdata"),
+                "/usr/share/tesseract-ocr/5/tessdata",
+                "/usr/share/tesseract-ocr/4.00/tessdata",
+            ]
+            tessdata_dir = next((d for d in tessdata_candidates if d and Path(d).is_dir()), None)
+            if tessdata_dir or not (has_rapidocr or win_langs):
+                try:
+                    tess_pages: list[str] = []
+                    for p_idx in range(len(doc)):
+                        page = doc[p_idx]
+                        existing = page.get_text("text").strip()
+                        if skip_existing_text and len(existing) > 25:
+                            tess_pages.append(existing)
+                            continue
+                        tp_kw: dict[str, Any] = {"language": tess_lang, "dpi": dpi, "full": True}
+                        if tessdata_dir:
+                            tp_kw["tessdata"] = tessdata_dir
+                        tp = page.get_textpage_ocr(**tp_kw)
+                        txt_out = page.get_text("text", textpage=tp)
+                        words = page.get_text("words", textpage=tp)
+                        for w in words:
+                            wx0, wy0, wx1, wy1, wtxt = float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4])
+                            if wtxt.strip():
+                                page.insert_text(
+                                    pymupdf.Point(wx0, wy1),
+                                    wtxt,
+                                    fontsize=min(48.0, max(6.0, (wy1 - wy0) * 0.85)),
+                                    render_mode=3,
+                                )
+                        tess_pages.append(txt_out)
+                    doc.save(out_path, garbage=3, deflate=True)
+                    return {
+                        "engine": "tesseract",
+                        "pages": len(doc),
+                        "text": "\n\n--- Page Break ---\n\n".join(tess_pages),
+                    }
+                except Exception:
+                    if not (has_rapidocr or win_langs):
+                        raise
+                    extracted_pages.clear()
 
         # Fallback 1: RapidOCR (if installed via pip)
         if has_rapidocr:

@@ -257,6 +257,12 @@ export const TOOL_COLUMNS = [
                   { value: "on", label: "Force OCR (All scanned pages, local engine)" },
                 ],
               },
+              {
+                key: "enhance_scans",
+                label: "Clean Notebook / Scan Contrast (Brighten paper & sharpen ink)",
+                type: "checkbox",
+                default: false,
+              },
             ],
           },
           {

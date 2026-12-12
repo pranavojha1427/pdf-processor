@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import math
+import os
 import re
 import shutil
 import uuid
@@ -15,6 +18,7 @@ from xml.sax.saxutils import escape as xml_escape
 import lxml.etree as ET
 import pymupdf
 import xlsxwriter
+from PIL import Image, ImageEnhance, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
@@ -452,6 +456,56 @@ def _group_runs_into_lines(
     return lines
 
 
+def _prepare_raster_image(
+    data: bytes,
+    ext: str,
+    *,
+    enhance_scan: bool = False,
+    max_dim: int = 1900,
+    quality: int = 82,
+    force_compress: bool = False,
+) -> tuple[bytes, str]:
+    """Optimize oversized photographic scans / rotated PNGs and optionally boost notebook scan contrast."""
+    needs_work = (
+        enhance_scan
+        or force_compress
+        or (ext == "png" and len(data) > 140_000)
+        or len(data) > 650_000
+    )
+    if not needs_work:
+        return data, ext
+
+    try:
+        with Image.open(io.BytesIO(data)) as raw_im:
+            if raw_im.mode in ("RGBA", "LA", "P"):
+                rgba = raw_im.convert("RGBA")
+                min_alpha = rgba.getchannel("A").getextrema()[0]
+                if min_alpha < 250 and not enhance_scan and not force_compress:
+                    return data, ext
+                rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+                im = rgb
+            else:
+                im = raw_im.convert("RGB")
+
+            if max(im.size) > max_dim:
+                im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+            if enhance_scan:
+                im = ImageOps.autocontrast(im, cutoff=1)
+                im = ImageEnhance.Contrast(im).enhance(1.24)
+                im = ImageEnhance.Sharpness(im).enhance(1.22)
+
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=quality, optimize=True)
+            cand = buf.getvalue()
+            if enhance_scan or force_compress or len(cand) < len(data):
+                return cand, "jpg"
+    except Exception:
+        pass
+    return data, ext
+
+
 def _extract_images(page: pymupdf.Page, doc: pymupdf.Document | None = None) -> list[ImageData]:
     images: list[ImageData] = []
     seen_boxes: list[tuple[float, float, float, float]] = []
@@ -463,11 +517,12 @@ def _extract_images(page: pymupdf.Page, doc: pymupdf.Document | None = None) -> 
         )
 
     needs_dict_fallback = False
-    if doc is not None and page.rotation == 0:
+    if doc is not None:
         img_infos = page.get_image_info(xrefs=True)
         if not img_infos:
             return []
         smask_map = {item[0]: item[1] for item in page.get_images(full=False)}
+        rot = int(page.rotation or 0) % 360
         for info in img_infos:
             bx0, by0, bx1, by1 = [float(v) for v in info["bbox"]]
             bw, bh = bx1 - bx0, by1 - by0
@@ -485,7 +540,7 @@ def _extract_images(page: pymupdf.Page, doc: pymupdf.Document | None = None) -> 
                 and float(t[0]) > 0
                 and float(t[3]) > 0
             )
-            if xref > 0 and smask_map.get(xref, 0) == 0 and not info.get("has-mask", False) and upright:
+            if xref > 0 and smask_map.get(xref, 0) == 0 and not info.get("has-mask", False) and (rot == 0 and upright):
                 extracted = doc.extract_image(xref)
                 raw_ext = str((extracted or {}).get("ext", "")).lower()
                 ext = "jpg" if raw_ext == "jpeg" else raw_ext
@@ -497,6 +552,23 @@ def _extract_images(page: pymupdf.Page, doc: pymupdf.Document | None = None) -> 
                     seen_boxes.append(box)
                     images.append(ImageData(bbox=box, data=bytes(extracted["image"]), ext=ext))
                     continue
+            if xref > 0 and smask_map.get(xref, 0) == 0 and not info.get("has-mask", False) and rot in (90, 180, 270):
+                extracted = doc.extract_image(xref)
+                raw_ext = str((extracted or {}).get("ext", "")).lower()
+                cs = int((extracted or {}).get("colorspace", 0) or 0)
+                if extracted and raw_ext in ("png", "jpeg", "jpg") and cs in (1, 3) and extracted.get("image"):
+                    try:
+                        with Image.open(io.BytesIO(bytes(extracted["image"]))) as rim:
+                            rotated = rim.rotate(-rot, expand=True).convert("RGB")
+                            rw, rh = rotated.size
+                            if abs((rw / max(1, rh)) / max(bw / bh, 1e-4) - 1.0) <= 0.18:
+                                out_buf = io.BytesIO()
+                                rotated.save(out_buf, format="JPEG", quality=84, optimize=True)
+                                seen_boxes.append(box)
+                                images.append(ImageData(bbox=box, data=out_buf.getvalue(), ext="jpg"))
+                                continue
+                    except Exception:
+                        pass
             needs_dict_fallback = True
     else:
         needs_dict_fallback = True
@@ -518,7 +590,8 @@ def _extract_images(page: pymupdf.Page, doc: pymupdf.Document | None = None) -> 
             if _is_seen(box):
                 continue
             seen_boxes.append(box)
-            images.append(ImageData(bbox=box, data=bytes(blk["image"]), ext=ext))
+            opt_data, opt_ext = _prepare_raster_image(bytes(blk["image"]), ext)
+            images.append(ImageData(bbox=box, data=opt_data, ext=opt_ext))
     return images
 
 
@@ -1317,7 +1390,13 @@ def _sect_pr_xml(pw_pt: float, ph_pt: float, ml_pt: float, mt_pt: float, mr_pt: 
     )
 
 
-def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow", ocr: str = "auto") -> Path:
+def pdf_to_word(
+    pdf_path: Path,
+    out_path: Path,
+    mode: str = "flow",
+    ocr: str = "auto",
+    enhance_scans: bool = False,
+) -> Path:
     """Convert PDF to editable .docx using geometry-aware reconstruction ('flow' or 'exact')."""
     mode = (mode or "flow").lower().strip()
     if mode not in ("flow", "exact"):
@@ -1347,9 +1426,31 @@ def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow", ocr: str = "
 
     media_files: list[tuple[str, bytes]] = []
     rels_entries: list[tuple[str, str, str]] = []
+    media_by_hash: dict[str, tuple[str, str, int]] = {}
     img_counter = 0
+    docpr_counter = 0
     box_counter = 0
     body_parts: list[str] = []
+
+    def _register_media(raw_data: bytes, raw_ext: str, *, is_vector: bool = False) -> tuple[str, str, int]:
+        nonlocal img_counter, docpr_counter
+        docpr_counter += 1
+        data, ext = _prepare_raster_image(
+            raw_data,
+            raw_ext,
+            enhance_scan=bool(enhance_scans and not is_vector),
+        )
+        digest = hashlib.sha1(data).hexdigest()
+        if digest in media_by_hash:
+            rid, _fname, _ = media_by_hash[digest]
+            return rid, ext, docpr_counter
+        img_counter += 1
+        rid = f"rIdImg{img_counter}"
+        fname = f"media/image{img_counter}.{ext}"
+        media_files.append((fname, data))
+        rels_entries.append((rid, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", fname))
+        media_by_hash[digest] = (rid, fname, docpr_counter)
+        return rid, ext, docpr_counter
 
     try:
         with pymupdf.open(working_pdf) as mu_doc:
@@ -1426,21 +1527,18 @@ def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow", ocr: str = "
                     anchor_runs: list[str] = []
                     # 1. Graphics & Raster Images anchored relative to page
                     for im in [*vector_imgs, *images]:
-                        img_counter += 1
-                        rid = f"rIdImg{img_counter}"
-                        fname = f"media/image{img_counter}.{im.ext}"
-                        media_files.append((fname, im.data))
-                        rels_entries.append((rid, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", fname))
+                        is_vec = im in vector_imgs
+                        rid, ext_used, docpr_id = _register_media(im.data, im.ext, is_vector=is_vec)
                         anchor_runs.append(
                             _anchored_image_xml(
                                 rid,
-                                img_counter,
-                                im.ext,
+                                docpr_id,
+                                ext_used,
                                 im.bbox[0],
                                 im.bbox[1],
                                 im.bbox[2] - im.bbox[0],
                                 im.bbox[3] - im.bbox[1],
-                                behind_doc=im in vector_imgs,
+                                behind_doc=is_vec,
                             )
                         )
                     # 2. Tables anchored as single-item border-exact frames
@@ -1608,18 +1706,15 @@ def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow", ocr: str = "
 
                     elif kind == "image":
                         im: ImageData = payload
-                        img_counter += 1
-                        rid = f"rIdImg{img_counter}"
-                        fname = f"media/image{img_counter}.{im.ext}"
-                        media_files.append((fname, im.data))
-                        rels_entries.append((rid, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", fname))
+                        is_vec = im in vector_imgs
+                        rid, ext_used, docpr_id = _register_media(im.data, im.ext, is_vector=is_vec)
 
                         iw = im.bbox[2] - im.bbox[0]
                         ih = im.bbox[3] - im.bbox[1]
                         overlaps_text = any(not (ln.y1 <= im.bbox[1] + 2 or ln.y0 >= im.bbox[3] - 2) for ln in lines)
                         if overlaps_text:
                             pending_anchors.append(
-                                _anchored_image_xml(rid, img_counter, im.ext, im.bbox[0], im.bbox[1], iw, ih, behind_doc=True)
+                                _anchored_image_xml(rid, docpr_id, ext_used, im.bbox[0], im.bbox[1], iw, ih, behind_doc=True)
                             )
                         else:
                             max_w = max(24.0, pw - ml - mr - 2.0)
@@ -1629,13 +1724,31 @@ def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow", ocr: str = "
                             fit_h = ih * scale_fit
                             gap = max(0.0, im.bbox[1] - cursor_y) * gap_scale
                             ind = max(0, int(round((im.bbox[0] - ml) * 20)))
-                            body_parts.append(_inline_image_xml(rid, img_counter, im.ext, fit_w, fit_h, indent_twips=ind, space_before_pt=gap))
+                            body_parts.append(_inline_image_xml(rid, docpr_id, ext_used, fit_w, fit_h, indent_twips=ind, space_before_pt=gap))
                             cursor_y = max(cursor_y, im.bbox[1] + fit_h)
 
                 if pending_anchors:
                     body_parts.append(f'<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>{"".join(pending_anchors)}</w:p>')
 
-            return _write_docx_package("".join(body_parts), last_sect, media_files, rels_entries, out_path)
+            body_xml_str = "".join(body_parts)
+            _write_docx_package(body_xml_str, last_sect, media_files, rels_entries, out_path)
+            if (os.getenv("VERCEL") or os.getenv("VERCEL_ENV")) and media_files and out_path.stat().st_size > 3_700_000:
+                comp_media: list[tuple[str, bytes]] = []
+                for fname, mdata in media_files:
+                    m_ext = fname.rsplit(".", 1)[-1].lower()
+                    if m_ext == "jpg":
+                        new_data, _ = _prepare_raster_image(
+                            mdata,
+                            "jpg",
+                            max_dim=1350,
+                            quality=66,
+                            force_compress=True,
+                        )
+                        comp_media.append((fname, new_data))
+                    else:
+                        comp_media.append((fname, mdata))
+                _write_docx_package(body_xml_str, last_sect, comp_media, rels_entries, out_path)
+            return out_path
     finally:
         if ocr_tmp is not None:
             ocr_tmp.unlink(missing_ok=True)

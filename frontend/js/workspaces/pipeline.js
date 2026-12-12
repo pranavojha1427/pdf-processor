@@ -56,7 +56,9 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
 
   let noticeHtml = "";
   const mo = capabilities?.ms_office || {};
-  if (tool.slug === "pdf-to-pdfa" && !capabilities?.binaries?.ghostscript?.available) {
+  if (tool.slug === "pdf-to-word") {
+    noticeHtml = `<div class="alert-info">Printed PDFs extract as editable paragraphs &amp; tables. Real pen-on-paper handwritten copy pages embed cleanly as images inside <code>.docx</code> &mdash; enable <strong>Clean Notebook / Scan Contrast</strong> below for brighter paper &amp; sharper ink (full human handwriting transcription requires AI Vision, which is currently On Hold).</div>`;
+  } else if (tool.slug === "pdf-to-pdfa" && !capabilities?.binaries?.ghostscript?.available) {
     noticeHtml = `<div class="alert-warn">Ghostscript is not installed, so PDF/A uses the built-in PyMuPDF archival preparation mode (flattened forms, subset fonts, PDF/A XMP metadata). Run <code>scripts/setup-tools.ps1</code> to enable strict Ghostscript ISO PDF/A.</div>`;
   } else if (
     ["word-to-pdf", "excel-to-pdf", "ppt-to-pdf"].includes(tool.slug) &&
@@ -114,9 +116,24 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
   const form = root.querySelector("#pl-options-form");
   const runBtn = root.querySelector("#pl-run-btn");
 
+  const CLOUD_BATCH_OUTPUTS = {
+    "pdf-to-word": { kind: "docx", ext: ".docx" },
+    "compress-pdf": { kind: "pdf", ext: "_compressed.pdf" },
+    "pdf-to-pdfa": { kind: "pdf", ext: "_pdfa.pdf" },
+    "pdf-to-jpg": { kind: "zip", ext: "_jpg.zip" },
+  };
+
   function renderQueue() {
     const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
-    if (isCloud && totalBytes > 4.2 * 1024 * 1024) {
+    const canCloudBatch =
+      isCloud &&
+      files.length === 1 &&
+      files[0].name.toLowerCase().endsWith(".pdf") &&
+      CLOUD_BATCH_OUTPUTS[tool.slug] &&
+      totalBytes > 3.5 * 1024 * 1024;
+    if (canCloudBatch) {
+      cloudSizeWarn.innerHTML = `<div class="alert-info" style="margin-top:12px;margin-bottom:0;">Large PDF (${formatBytes(totalBytes)}): will auto-split in your browser into cloud-safe batches and stitch one seamless file.</div>`;
+    } else if (isCloud && totalBytes > 4.2 * 1024 * 1024) {
       cloudSizeWarn.innerHTML = `<div class="alert-warn" style="margin-top:12px;margin-bottom:0;">Total size is ${formatBytes(totalBytes)}. Cloud serverless uploads cap at 4.5 MB &mdash; compress/split first or run locally if rejected.</div>`;
     } else {
       cloudSizeWarn.innerHTML = "";
@@ -194,14 +211,73 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
     runBtn.disabled = true;
     const origText = runBtn.textContent;
     const startedAt = Date.now();
+    let statusOverride = "";
     runBtn.textContent = "Processing...";
     const tick = setInterval(() => {
+      if (statusOverride) {
+        runBtn.textContent = statusOverride;
+        return;
+      }
       const secs = Math.floor((Date.now() - startedAt) / 1000);
       if (secs >= 1) runBtn.textContent = `Processing... ${secs}s`;
     }, 1000);
     resultHost.innerHTML = "";
     try {
-      const res = await postFormForDownload(tool.endpoint, fd);
+      const batchSpec = CLOUD_BATCH_OUTPUTS[tool.slug];
+      const useCloudBatch =
+        isCloud &&
+        batchSpec &&
+        files.length === 1 &&
+        files[0].name.toLowerCase().endsWith(".pdf") &&
+        files[0].size > 3.5 * 1024 * 1024;
+
+      let res;
+      if (useCloudBatch) {
+        statusOverride = "Splitting large PDF in browser...";
+        runBtn.textContent = statusOverride;
+        const {
+          splitPdfFileIntoBatches,
+          mergeDocxBlobs,
+          mergePdfBlobs,
+          mergeZipBlobs,
+        } = await import("../cloud_batch.js");
+        const chunks = await splitPdfFileIntoBatches(files[0]);
+        const outBlobs = [];
+        let lastHeaders = {};
+        for (let ci = 0; ci < chunks.length; ci++) {
+          statusOverride = `Converting batch ${ci + 1} / ${chunks.length}...`;
+          runBtn.textContent = statusOverride;
+          const bfd = new FormData();
+          bfd.append("file", chunks[ci]);
+          form.querySelectorAll("[data-opt]").forEach((el) => {
+            const k = el.dataset.opt;
+            if (el.type === "checkbox") {
+              bfd.append(k, el.checked ? "true" : "false");
+            } else if (el.value !== "") {
+              bfd.append(k, el.value);
+            }
+          });
+          const partRes = await postFormForDownload(tool.endpoint, bfd);
+          outBlobs.push(partRes.blob);
+          lastHeaders = partRes.headers;
+        }
+        statusOverride = "Stitching final file...";
+        runBtn.textContent = statusOverride;
+        const finalBlob =
+          batchSpec.kind === "docx"
+            ? await mergeDocxBlobs(outBlobs)
+            : batchSpec.kind === "pdf"
+              ? await mergePdfBlobs(outBlobs)
+              : await mergeZipBlobs(outBlobs);
+        const baseStem = files[0].name.replace(/\.[^.]+$/, "");
+        res = {
+          blob: finalBlob,
+          filename: `${baseStem}${batchSpec.ext}`,
+          headers: lastHeaders,
+        };
+      } else {
+        res = await postFormForDownload(tool.endpoint, fd);
+      }
       renderResultBox(resultHost, res, (slug) => navigate(`#/tool/${slug}`));
       showToast(`${tool.name} completed!`, "success");
     } catch (err) {
