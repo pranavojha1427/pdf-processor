@@ -33,13 +33,16 @@ def _find_executable(names: list[str], extra_paths: list[str]) -> str | None:
 def detect_chrome() -> str | None:
     """Return path to Google Chrome or Microsoft Edge for headless PDF printing."""
     return _find_executable(
-        ["chrome", "msedge", "chromium", "google-chrome"],
+        ["chrome", "msedge", "chromium", "chromium-browser", "google-chrome"],
         [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
             os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
         ],
     )
 

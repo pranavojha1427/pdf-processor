@@ -7,6 +7,7 @@ import csv
 import html
 import ipaddress
 import mimetypes
+import os
 import re
 import shutil
 import socket
@@ -97,6 +98,7 @@ def html_source_to_pdf(
         "--disable-extensions",
         "--no-pdf-header-footer",
         "--print-to-pdf-no-header",
+        *(["--no-sandbox", "--disable-dev-shm-usage"] if os.name != "nt" else []),
         f"--user-data-dir={profile_dir}",
         f"--print-to-pdf={out_pdf_path.resolve()}",
         target_arg,

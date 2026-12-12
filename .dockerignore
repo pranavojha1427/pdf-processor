@@ -1,0 +1,15 @@
+.git/
+.venv/
+backend/.venv/
+**/__pycache__/
+**/*.pyc
+data/
+*.db
+*.sqlite
+*.log
+.env
+.env.*
+.vscode/
+.idea/
+scripts/
+start.ps1
