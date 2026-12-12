@@ -71,7 +71,7 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
       </aside>
 
       <section class="studio-stage" id="st-stage">
-        <div style="display:flex;gap:8px;align-items:center;background:#fff;padding:6px 12px;border-radius:8px;border:1px solid var(--border);font-size:12.5px;">
+        <div class="studio-pager">
           <button type="button" class="icon-btn" id="st-prev-pg">&larr;</button>
           <span id="st-pg-indicator">Page 1 / 1</span>
           <button type="button" class="icon-btn" id="st-next-pg">&rarr;</button>

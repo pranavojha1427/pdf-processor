@@ -7,7 +7,59 @@ export function renderDashboard(root, capabilities, navigate) {
   let suggestedSlugs = null;
   let droppedFileName = "";
 
+  const activeCount = ALL_TOOLS.filter((t) => !t.onHold).length;
+
   root.innerHTML = `
+    <section class="dash-hero" id="dash-hero">
+      <div class="hero-copy">
+        <div class="hero-kicker">
+          <span class="kicker-dot"></span>
+          <span>Spatial 3D PDF &amp; Office Engine</span>
+        </div>
+        <h1 class="hero-title">Every PDF Workflow, <span class="hero-accent">Rendered in 3D Depth</span></h1>
+        <p class="hero-sub">Convert Word, Excel, PowerPoint &amp; HTML, organize pages, redact permanently, OCR scans, and cryptographically sign — 100% free with zero watermarks.</p>
+        <div class="hero-metrics">
+          <span class="hero-metric-pill"><strong>${activeCount}</strong> Active Tools</span>
+          <span class="hero-metric-pill"><strong>Fidelity+</strong> Layout Engine</span>
+          <span class="hero-metric-pill"><strong>Private</strong> Zero Upload Limits</span>
+        </div>
+      </div>
+
+      <div class="hero-3d-stage" aria-hidden="true">
+        <div class="hero-3d-stack" id="hero-3d-stack">
+          <div class="stack-layer stack-back">
+            <span class="stack-badge stack-badge-amber">PPTX / XLSX</span>
+            <div class="stack-lines">
+              <span class="stack-line w70"></span>
+              <span class="stack-line w90"></span>
+              <span class="stack-line w55"></span>
+            </div>
+          </div>
+          <div class="stack-layer stack-mid">
+            <span class="stack-badge stack-badge-blue">DOCX</span>
+            <div class="stack-lines">
+              <span class="stack-line w80"></span>
+              <span class="stack-line w60"></span>
+              <span class="stack-line w85"></span>
+            </div>
+          </div>
+          <div class="stack-layer stack-front">
+            <div class="stack-front-head">
+              <span class="stack-badge stack-badge-red">PDF</span>
+              <span class="stack-seal">3D</span>
+            </div>
+            <div class="stack-lines">
+              <span class="stack-line w90"></span>
+              <span class="stack-line w65"></span>
+              <span class="stack-line w75"></span>
+              <span class="stack-line w45"></span>
+            </div>
+            <div class="stack-orb-chip">Ready</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="dash-toolbar">
       <div class="search-wrap">
         <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
@@ -29,11 +81,15 @@ export function renderDashboard(root, capabilities, navigate) {
     <div id="tools-grid-host" class="tools-columns"></div>
   `;
 
+  const heroEl = root.querySelector("#dash-hero");
+  const heroStack = root.querySelector("#hero-3d-stack");
   const searchInput = root.querySelector("#tool-search");
   const quickDropBar = root.querySelector("#quick-drop-bar");
   const quickDropInput = root.querySelector("#quick-drop-input");
   const suggestHost = root.querySelector("#smart-suggest-host");
   const gridHost = root.querySelector("#tools-grid-host");
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  let activeHoverTile = null;
 
   function handleSmartFile(file) {
     if (!file) return;
@@ -104,9 +160,9 @@ export function renderDashboard(root, capabilities, navigate) {
                 : t.optionalBinary && !capabilities?.binaries?.[t.optionalBinary]?.available
                   ? `<span class="badge badge-opt" title="Uses fallback engine; optional binary improves conformance">Fallback</span>`
                   : "";
-              const highlightStyle = isSuggested ? `style="border-color:#2563eb;background:#eff6ff;"` : "";
+              const suggestedClass = isSuggested ? " is-suggested" : "";
               return `
-                <button type="button" class="tool-tile ${t.onHold ? "on-hold" : ""}" data-slug="${t.slug}" ${highlightStyle} title="${escapeHtml(t.desc)}">
+                <button type="button" class="tool-tile ${t.onHold ? "on-hold" : ""}${suggestedClass}" data-slug="${t.slug}" title="${escapeHtml(t.desc)}">
                   ${renderToolIcon(t)}
                   <span class="tool-name-wrap">
                     <span class="tool-name">${escapeHtml(t.name)}</span>
@@ -159,6 +215,53 @@ export function renderDashboard(root, capabilities, navigate) {
     quickDropBar.classList.remove("dragover");
     if (e.dataTransfer.files?.[0]) handleSmartFile(e.dataTransfer.files[0]);
   });
+
+  if (!reducedMotion) {
+    if (heroEl && heroStack) {
+      heroEl.addEventListener("pointermove", (e) => {
+        const rect = heroEl.getBoundingClientRect();
+        const nx = (e.clientX - rect.left) / Math.max(rect.width, 1) - 0.5;
+        const ny = (e.clientY - rect.top) / Math.max(rect.height, 1) - 0.5;
+        heroStack.style.setProperty("--hero-rx", `${(12 - ny * 14).toFixed(2)}deg`);
+        heroStack.style.setProperty("--hero-ry", `${(-20 + nx * 20).toFixed(2)}deg`);
+      });
+      heroEl.addEventListener("pointerleave", () => {
+        heroStack.style.removeProperty("--hero-rx");
+        heroStack.style.removeProperty("--hero-ry");
+      });
+    }
+
+    const resetTileTilt = (tile) => {
+      if (!tile) return;
+      tile.style.removeProperty("--rx");
+      tile.style.removeProperty("--ry");
+      tile.style.removeProperty("--mx");
+      tile.style.removeProperty("--my");
+    };
+
+    gridHost.addEventListener("pointermove", (e) => {
+      const tile = e.target.closest?.(".tool-tile");
+      if (activeHoverTile && activeHoverTile !== tile) {
+        resetTileTilt(activeHoverTile);
+      }
+      activeHoverTile = tile || null;
+      if (!tile) return;
+      const rect = tile.getBoundingClientRect();
+      const px = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(rect.width, 1)));
+      const py = Math.min(1, Math.max(0, (e.clientY - rect.top) / Math.max(rect.height, 1)));
+      const rx = ((0.5 - py) * 11).toFixed(2);
+      const ry = ((px - 0.5) * 13).toFixed(2);
+      tile.style.setProperty("--rx", `${rx}deg`);
+      tile.style.setProperty("--ry", `${ry}deg`);
+      tile.style.setProperty("--mx", `${(px * 100).toFixed(1)}%`);
+      tile.style.setProperty("--my", `${(py * 100).toFixed(1)}%`);
+    });
+
+    gridHost.addEventListener("pointerleave", () => {
+      resetTileTilt(activeHoverTile);
+      activeHoverTile = null;
+    });
+  }
 
   renderGrid();
 }

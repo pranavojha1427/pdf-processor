@@ -124,7 +124,7 @@ export function renderResultBox(container, result, onHandoffTool) {
   container.innerHTML = `
     <div class="result-card">
       <div><strong>Ready:</strong> ${escapeHtml(result.filename)} (${formatBytes(result.blob.size)})</div>
-      ${statsLines.length ? `<div style="font-size:12.5px;color:#166534;margin-top:4px;">${statsLines.map(escapeHtml).join(" · ")}</div>` : ""}
+      ${statsLines.length ? `<div class="result-stats">${statsLines.map(escapeHtml).join(" · ")}</div>` : ""}
       <div class="result-actions">
         <button type="button" class="btn btn-primary btn-sm" id="res-dl-btn">Download ${escapeHtml(result.filename)}</button>
         ${isPdf ? `
