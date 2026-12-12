@@ -5,8 +5,7 @@ python-multipart>=0.0.12
 pydantic>=2.10.0
 
 # Core PDF, Image & Document Engines (compact for <250 MB serverless deploys)
-pymupdf>=1.25.0
-pdfplumber>=0.11.0
+pymupdf>=1.25.0,<1.28
 reportlab>=4.2.0
 pillow>=11.0.0
 python-pptx>=1.0.0

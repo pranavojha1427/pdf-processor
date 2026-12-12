@@ -13,7 +13,6 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 import lxml.etree as ET
-import pdfplumber
 import pymupdf
 import xlsxwriter
 from pptx import Presentation
@@ -22,7 +21,10 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
+from ..core.capabilities import detect_tesseract, detect_win_ocr_languages, has_module
 from .optimize_ocr import ocr_pdf
+
+_RAWDICT_TEXT_ONLY_FLAGS = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +296,7 @@ def _split_span_by_rawdict(sp: dict[str, Any]) -> list[TextRun]:
 
 def _extract_raw_runs(page: pymupdf.Page) -> list[TextRun]:
     runs: list[TextRun] = []
-    pdict = page.get_text("rawdict")
+    pdict = page.get_text("rawdict", flags=_RAWDICT_TEXT_ONLY_FLAGS)
     for blk in pdict.get("blocks", []):
         if blk.get("type") != 0:
             continue
@@ -450,26 +452,73 @@ def _group_runs_into_lines(
     return lines
 
 
-def _extract_images(page: pymupdf.Page) -> list[ImageData]:
+def _extract_images(page: pymupdf.Page, doc: pymupdf.Document | None = None) -> list[ImageData]:
     images: list[ImageData] = []
     seen_boxes: list[tuple[float, float, float, float]] = []
-    pdict = page.get_text("dict")
-    for blk in pdict.get("blocks", []):
-        if blk.get("type") != 1 or not blk.get("image"):
-            continue
-        bx0, by0, bx1, by1 = [float(v) for v in blk["bbox"]]
-        if (bx1 - bx0) < 6 or (by1 - by0) < 6:
-            continue
-        ext = str(blk.get("ext", "png")).lower()
-        if ext == "jpeg":
-            ext = "jpg"
-        if ext not in ("png", "jpg"):
-            ext = "png"
-        box = (bx0, by0, bx1, by1)
-        if any(_rects_overlap(box, s, pad=-2.0) and abs(box[0] - s[0]) < 2 and abs(box[1] - s[1]) < 2 for s in seen_boxes):
-            continue
-        seen_boxes.append(box)
-        images.append(ImageData(bbox=box, data=bytes(blk["image"]), ext=ext))
+
+    def _is_seen(box: tuple[float, float, float, float]) -> bool:
+        return any(
+            _rects_overlap(box, s, pad=-2.0) and abs(box[0] - s[0]) < 2 and abs(box[1] - s[1]) < 2
+            for s in seen_boxes
+        )
+
+    needs_dict_fallback = False
+    if doc is not None and page.rotation == 0:
+        img_infos = page.get_image_info(xrefs=True)
+        if not img_infos:
+            return []
+        smask_map = {item[0]: item[1] for item in page.get_images(full=False)}
+        for info in img_infos:
+            bx0, by0, bx1, by1 = [float(v) for v in info["bbox"]]
+            bw, bh = bx1 - bx0, by1 - by0
+            if bw < 6 or bh < 6:
+                continue
+            box = (bx0, by0, bx1, by1)
+            if _is_seen(box):
+                continue
+            xref = int(info.get("xref") or 0)
+            t = info.get("transform") or ()
+            upright = (
+                len(t) >= 4
+                and abs(float(t[1])) < 1e-3
+                and abs(float(t[2])) < 1e-3
+                and float(t[0]) > 0
+                and float(t[3]) > 0
+            )
+            if xref > 0 and smask_map.get(xref, 0) == 0 and not info.get("has-mask", False) and upright:
+                extracted = doc.extract_image(xref)
+                raw_ext = str((extracted or {}).get("ext", "")).lower()
+                ext = "jpg" if raw_ext == "jpeg" else raw_ext
+                cs = int((extracted or {}).get("colorspace", 0) or 0)
+                iw = max(1, int((extracted or {}).get("width", 1) or 1))
+                ih = max(1, int((extracted or {}).get("height", 1) or 1))
+                aspect_ok = abs((iw / ih) / max(bw / bh, 1e-4) - 1.0) <= 0.15
+                if extracted and ext in ("png", "jpg") and cs in (1, 3) and aspect_ok and extracted.get("image"):
+                    seen_boxes.append(box)
+                    images.append(ImageData(bbox=box, data=bytes(extracted["image"]), ext=ext))
+                    continue
+            needs_dict_fallback = True
+    else:
+        needs_dict_fallback = True
+
+    if needs_dict_fallback:
+        pdict = page.get_text("dict")
+        for blk in pdict.get("blocks", []):
+            if blk.get("type") != 1 or not blk.get("image"):
+                continue
+            bx0, by0, bx1, by1 = [float(v) for v in blk["bbox"]]
+            if (bx1 - bx0) < 6 or (by1 - by0) < 6:
+                continue
+            ext = str(blk.get("ext", "png")).lower()
+            if ext == "jpeg":
+                ext = "jpg"
+            if ext not in ("png", "jpg"):
+                ext = "png"
+            box = (bx0, by0, bx1, by1)
+            if _is_seen(box):
+                continue
+            seen_boxes.append(box)
+            images.append(ImageData(bbox=box, data=bytes(blk["image"]), ext=ext))
     return images
 
 
@@ -504,6 +553,8 @@ def _extract_tables_clean(
     underline_rects: list[pymupdf.Rect],
 ) -> list[TableData]:
     """Detect real ruled tables accurately without falling for invisible white background boxes."""
+    if not all_runs or len(visible_drawings) < 2:
+        return []
     cand_tables = list(page.find_tables(strategy="lines_strict").tables)
     if not cand_tables and visible_drawings:
         for t in page.find_tables(strategy="lines").tables:
@@ -676,8 +727,19 @@ def _cluster_vector_regions(
     if not kept:
         return []
 
-    # Merge nearby/overlapping vector primitives within 8pt
-    boxes = [pymupdf.Rect(r) for r in kept]
+    # Bucket dense stylus/CAD paths in O(N) before pairwise merging
+    if len(kept) > 80:
+        buckets: dict[tuple[int, int], pymupdf.Rect] = {}
+        for r in kept:
+            key = (int(r.x0 // 24.0), int(r.y0 // 24.0))
+            if key in buckets:
+                buckets[key].include_rect(r)
+            else:
+                buckets[key] = pymupdf.Rect(r)
+        boxes = list(buckets.values())
+    else:
+        boxes = [pymupdf.Rect(r) for r in kept]
+
     changed = True
     while changed:
         changed = False
@@ -1255,23 +1317,33 @@ def _sect_pr_xml(pw_pt: float, ph_pt: float, ml_pt: float, mt_pt: float, mr_pt: 
     )
 
 
-def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow") -> Path:
+def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow", ocr: str = "auto") -> Path:
     """Convert PDF to editable .docx using geometry-aware reconstruction ('flow' or 'exact')."""
     mode = (mode or "flow").lower().strip()
     if mode not in ("flow", "exact"):
         mode = "flow"
+    ocr = (ocr or "auto").lower().strip()
+    if ocr not in ("auto", "off", "on"):
+        ocr = "auto"
 
     working_pdf = pdf_path
     ocr_tmp: Path | None = None
-    with pymupdf.open(pdf_path) as doc:
-        total_text = sum(len(p.get_text("text").strip()) for p in doc)
-        if total_text < 15 and len(doc) > 0:
-            ocr_tmp = out_path.parent / f"_ocr_pre_{uuid.uuid4().hex[:6]}.pdf"
-            try:
-                ocr_pdf(pdf_path, ocr_tmp)
-                working_pdf = ocr_tmp
-            except Exception:
-                ocr_tmp = None
+    if ocr != "off":
+        has_ocr_engine = bool(
+            detect_tesseract() or detect_win_ocr_languages() or has_module("rapidocr_onnxruntime")
+        )
+        if has_ocr_engine:
+            with pymupdf.open(pdf_path) as doc:
+                page_count = len(doc)
+                if page_count > 0 and (ocr == "on" or page_count <= 6):
+                    total_text = sum(len(p.get_text("text").strip()) for p in doc)
+                    if total_text < 15:
+                        ocr_tmp = out_path.parent / f"_ocr_pre_{uuid.uuid4().hex[:6]}.pdf"
+                        try:
+                            ocr_pdf(pdf_path, ocr_tmp)
+                            working_pdf = ocr_tmp
+                        except Exception:
+                            ocr_tmp = None
 
     media_files: list[tuple[str, bytes]] = []
     rels_entries: list[tuple[str, str, str]] = []
@@ -1293,7 +1365,7 @@ def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow") -> Path:
                 all_runs = _extract_raw_runs(page)
                 tables = _extract_tables_clean(page, all_runs, visible_drawings, underlines)
                 table_rects = [t.bbox for t in tables]
-                images = _extract_images(page)
+                images = _extract_images(page, mu_doc)
 
                 # Separate non-table text runs and group into crisp baseline rows
                 body_runs = [
@@ -1308,9 +1380,7 @@ def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow") -> Path:
                 vec_regions = _cluster_vector_regions(page, visible_drawings, vec_excludes, underlines)
                 vector_imgs: list[ImageData] = []
                 if vec_regions:
-                    bg_png = _render_vector_backdrop_png(mu_doc, p_idx, exclude_rects=vec_excludes, dpi=200, alpha=True)
-                    with pymupdf.open(stream=bg_png, filetype="png") as bg_img_doc:
-                        bg_pix = bg_img_doc[0].get_pixmap(alpha=True)
+                    bg_png = _render_vector_backdrop_png(mu_doc, p_idx, exclude_rects=vec_excludes, dpi=180, alpha=True)
                     from PIL import Image
                     import io as _io
                     full_im = Image.open(_io.BytesIO(bg_png)).convert("RGBA")
@@ -1552,10 +1622,15 @@ def pdf_to_word(pdf_path: Path, out_path: Path, mode: str = "flow") -> Path:
                                 _anchored_image_xml(rid, img_counter, im.ext, im.bbox[0], im.bbox[1], iw, ih, behind_doc=True)
                             )
                         else:
+                            max_w = max(24.0, pw - ml - mr - 2.0)
+                            max_h = max(24.0, ph - mt - mb - 4.0)
+                            scale_fit = min(1.0, max_w / max(1.0, iw), max_h / max(1.0, ih))
+                            fit_w = iw * scale_fit
+                            fit_h = ih * scale_fit
                             gap = max(0.0, im.bbox[1] - cursor_y) * gap_scale
                             ind = max(0, int(round((im.bbox[0] - ml) * 20)))
-                            body_parts.append(_inline_image_xml(rid, img_counter, im.ext, iw, ih, indent_twips=ind, space_before_pt=gap))
-                            cursor_y = max(cursor_y, im.bbox[3])
+                            body_parts.append(_inline_image_xml(rid, img_counter, im.ext, fit_w, fit_h, indent_twips=ind, space_before_pt=gap))
+                            cursor_y = max(cursor_y, im.bbox[1] + fit_h)
 
                 if pending_anchors:
                     body_parts.append(f'<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>{"".join(pending_anchors)}</w:p>')
@@ -1657,7 +1732,7 @@ def pdf_to_ppt(pdf_path: Path, out_path: Path, mode: str = "editable") -> Path:
                 all_runs = _extract_raw_runs(page)
                 tables = _extract_tables_clean(page, all_runs, visible_drawings, underlines)
                 table_rects = [t.bbox for t in tables]
-                images = _extract_images(page)
+                images = _extract_images(page, doc)
 
                 # 1. Background vector art layer (non-table, non-image drawings only)
                 vec_excludes = table_rects + [im.bbox for im in images]

@@ -49,10 +49,40 @@ export async function fetchCapabilities(refresh = false) {
   return res.json();
 }
 
-export async function postFormForDownload(endpoint, formData) {
-  const res = await fetch(endpoint, { method: "POST", body: formData });
+export function isCloudRuntime(capabilities) {
+  if (!capabilities) return false;
+  const b = capabilities.binaries || {};
+  const mo = capabilities.ms_office || {};
+  return Boolean(
+    !capabilities.browsers?.headless_pdf &&
+    !capabilities.win_ocr?.available &&
+    !mo.word &&
+    !mo.excel &&
+    !mo.powerpoint &&
+    !b.libreoffice?.available &&
+    !b.ghostscript?.available &&
+    !b.tesseract?.available
+  );
+}
+
+export async function postFormForDownload(endpoint, formData, { timeoutMs = 115000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(endpoint, { method: "POST", body: formData, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error("Processing timed out. For large/scanned PDFs on cloud, turn OCR Off or compress/split first.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
+    let msg = res.status === 413
+      ? "File exceeds cloud upload limit (4.5 MB). Compress or split the PDF first, or run locally."
+      : `Request failed (${res.status})`;
     try {
       const err = await res.json();
       if (err.detail) msg = err.detail;

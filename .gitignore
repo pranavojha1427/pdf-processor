@@ -24,8 +24,9 @@ data/
 .DS_Store
 Thumbs.db
 
-# Vercel local project link
+# Vercel local project link and build output
 .vercel/
+public/
 
 .vercel
 .env*

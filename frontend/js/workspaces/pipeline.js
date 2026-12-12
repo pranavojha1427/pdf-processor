@@ -2,6 +2,7 @@ import {
   consumeStagedFile,
   escapeHtml,
   formatBytes,
+  isCloudRuntime,
   postFormForDownload,
   renderResultBox,
   showToast,
@@ -10,6 +11,7 @@ import { renderToolIcon } from "../icons.js";
 
 export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
   let files = [];
+  const isCloud = isCloudRuntime(capabilities);
   const staged = consumeStagedFile(tool.accept || "");
   if (staged) files.push(staged);
 
@@ -83,9 +85,10 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
           <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#2563eb" stroke-width="1.8">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
           </svg>
-          <div class="dropzone-title">Click or drag &amp; drop ${tool.multiple ? "files" : "a file"} here</div>
+          <div class="dropzone-title">Tap or drag &amp; drop ${tool.multiple ? "files" : "a file"} here</div>
           <div class="dropzone-hint">Accepted: ${escapeHtml(tool.accept || "any supported file")}</div>
         </div>
+        <div id="pl-cloud-size-warn"></div>
         <div id="pl-file-queue" class="file-queue"></div>
         <div id="pl-result"></div>
       </div>
@@ -105,12 +108,19 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
 
   const dz = root.querySelector("#pl-dropzone");
   const fileInput = root.querySelector("#pl-file-input");
+  const cloudSizeWarn = root.querySelector("#pl-cloud-size-warn");
   const queueHost = root.querySelector("#pl-file-queue");
   const resultHost = root.querySelector("#pl-result");
   const form = root.querySelector("#pl-options-form");
   const runBtn = root.querySelector("#pl-run-btn");
 
   function renderQueue() {
+    const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+    if (isCloud && totalBytes > 4.2 * 1024 * 1024) {
+      cloudSizeWarn.innerHTML = `<div class="alert-warn" style="margin-top:12px;margin-bottom:0;">Total size is ${formatBytes(totalBytes)}. Cloud serverless uploads cap at 4.5 MB &mdash; compress/split first or run locally if rejected.</div>`;
+    } else {
+      cloudSizeWarn.innerHTML = "";
+    }
     if (!files.length) {
       queueHost.innerHTML = "";
       return;
@@ -183,7 +193,12 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
 
     runBtn.disabled = true;
     const origText = runBtn.textContent;
+    const startedAt = Date.now();
     runBtn.textContent = "Processing...";
+    const tick = setInterval(() => {
+      const secs = Math.floor((Date.now() - startedAt) / 1000);
+      if (secs >= 1) runBtn.textContent = `Processing... ${secs}s`;
+    }, 1000);
     resultHost.innerHTML = "";
     try {
       const res = await postFormForDownload(tool.endpoint, fd);
@@ -192,6 +207,7 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
     } catch (err) {
       showToast(err.message || "Operation failed.", "error");
     } finally {
+      clearInterval(tick);
       runBtn.disabled = false;
       runBtn.textContent = origText;
     }

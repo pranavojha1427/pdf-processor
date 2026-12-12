@@ -17,12 +17,13 @@ router = APIRouter(prefix="/api/convert", tags=["convert"])
 async def pdf_to_word_endpoint(
     file: UploadFile = File(...),
     mode: str = Form(default="flow"),
+    ocr: str = Form(default="auto"),
 ):
     try:
         job_dir = make_job_dir("p2doc")
         src = await save_upload(file, job_dir)
         out = job_dir / f"{src.stem}.docx"
-        conv_svc.pdf_to_word(src, out, mode=mode)
+        conv_svc.pdf_to_word(src, out, mode=mode, ocr=ocr)
         return file_download(out, out.name)
     except Exception as exc:
         raise_mapped_error(exc)

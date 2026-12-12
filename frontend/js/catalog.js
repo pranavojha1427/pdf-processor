@@ -246,6 +246,17 @@ export const TOOL_COLUMNS = [
                   { value: "exact", label: "Exact Page Layout — Positioned Text Boxes & Graphics" },
                 ],
               },
+              {
+                key: "ocr",
+                label: "Scanned / Handwritten OCR",
+                type: "select",
+                default: "auto",
+                choices: [
+                  { value: "auto", label: "Auto (Fast — OCR <= 6 pages if local engine installed)" },
+                  { value: "off", label: "Off (Fastest — Embed scanned pages cleanly)" },
+                  { value: "on", label: "Force OCR (All scanned pages, local engine)" },
+                ],
+              },
             ],
           },
           {

@@ -2,8 +2,18 @@ import { TOOL_COLUMNS, ALL_TOOLS, suggestToolsForExtension } from "../catalog.js
 import { escapeHtml, setStagedFile, showToast } from "../api.js";
 import { renderToolIcon } from "../icons.js";
 
+const MOBILE_CAT_FILTERS = [
+  { id: "all", label: "All Tools", titles: null },
+  { id: "office", label: "Office & Convert", titles: ["Convert", "PDF to Office", "Office to PDF", "OpenOffice to PDF", "Convert to PDF", "iWork to PDF"] },
+  { id: "organize", label: "Organize & Shrink", titles: ["Compress", "Organize"] },
+  { id: "edit", label: "Edit & Sign", titles: ["Edit", "Fill & Sign"] },
+  { id: "images", label: "Images & Scan", titles: ["PDF to Image", "Image to PDF", "Scan"] },
+  { id: "protect", label: "Protect", titles: ["Protect", "AI PDF"] },
+];
+
 export function renderDashboard(root, capabilities, navigate) {
   let query = "";
+  let activeMobileCat = "all";
   let suggestedSlugs = null;
   let droppedFileName = "";
 
@@ -73,9 +83,15 @@ export function renderDashboard(root, capabilities, navigate) {
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
         </svg>
-        <span>Drop any file here to auto-highlight compatible tools</span>
+        <span>Pick or drop a file to match tools</span>
       </label>
     </section>
+
+    <div class="mobile-cat-bar" id="mobile-cat-bar" role="tablist" aria-label="Tool categories">
+      ${MOBILE_CAT_FILTERS.map(
+        (c) => `<button type="button" class="mcat-pill ${c.id === "all" ? "active" : ""}" data-mcat="${c.id}">${escapeHtml(c.label)}</button>`
+      ).join("")}
+    </div>
 
     <div id="smart-suggest-host"></div>
     <div id="tools-grid-host" class="tools-columns"></div>
@@ -86,9 +102,11 @@ export function renderDashboard(root, capabilities, navigate) {
   const searchInput = root.querySelector("#tool-search");
   const quickDropBar = root.querySelector("#quick-drop-bar");
   const quickDropInput = root.querySelector("#quick-drop-input");
+  const mobileCatBar = root.querySelector("#mobile-cat-bar");
   const suggestHost = root.querySelector("#smart-suggest-host");
   const gridHost = root.querySelector("#tools-grid-host");
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  const finePointer = window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches;
   let activeHoverTile = null;
 
   function handleSmartFile(file) {
@@ -103,6 +121,8 @@ export function renderDashboard(root, capabilities, navigate) {
       showToast(`Staged '${file.name}' — pick a highlighted tool below!`, "success");
     }
     renderSuggestions();
+    activeMobileCat = "all";
+    mobileCatBar.querySelectorAll(".mcat-pill").forEach((el) => el.classList.toggle("active", el.dataset.mcat === "all"));
     renderGrid();
   }
 
@@ -143,9 +163,13 @@ export function renderDashboard(root, capabilities, navigate) {
 
   function renderGrid() {
     const q = query.trim().toLowerCase();
+    const catDef = MOBILE_CAT_FILTERS.find((c) => c.id === activeMobileCat);
+    const allowedTitles = !q && catDef?.titles ? catDef.titles : null;
+
     gridHost.innerHTML = TOOL_COLUMNS.map((col) => {
       const groupsHtml = col.groups
         .map((grp) => {
+          if (allowedTitles && !allowedTitles.includes(grp.title)) return "";
           const matching = grp.tools.filter((t) => {
             if (!q) return true;
             return t.name.toLowerCase().includes(q) || grp.title.toLowerCase().includes(q) || (t.desc || "").toLowerCase().includes(q);
@@ -216,7 +240,15 @@ export function renderDashboard(root, capabilities, navigate) {
     if (e.dataTransfer.files?.[0]) handleSmartFile(e.dataTransfer.files[0]);
   });
 
-  if (!reducedMotion) {
+  mobileCatBar.addEventListener("click", (e) => {
+    const btn = e.target.closest?.("[data-mcat]");
+    if (!btn) return;
+    activeMobileCat = btn.dataset.mcat;
+    mobileCatBar.querySelectorAll(".mcat-pill").forEach((el) => el.classList.toggle("active", el === btn));
+    renderGrid();
+  });
+
+  if (!reducedMotion && finePointer) {
     if (heroEl && heroStack) {
       heroEl.addEventListener("pointermove", (e) => {
         const rect = heroEl.getBoundingClientRect();
