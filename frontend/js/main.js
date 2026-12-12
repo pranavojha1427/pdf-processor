@@ -56,10 +56,15 @@ function openCapabilitiesModal() {
   modalBody.innerHTML = `
     ${row("PyMuPDF + OpenCV + ReportLab + Cryptography", true, "Built-in core PDF, redaction, compression, signing & scanner engines")}
     ${row("ISO PDF/A Archival Builder (Built-in)", true, "sRGB ICC OutputIntent, XMP metadata, font subsetting & flattened forms")}
-    ${row("AI Vision & Concept Engine (Groq + Gemini)", true, (() => {
+    ${row("AI Vision & Concept Engine (Groq + Gemini + Ollama)", true, (() => {
       const sk = capabilities?.ai?.server_keys || {};
-      const ready = [sk.gemini ? "Gemini server key" : "", sk.groq ? "Groq server key" : ""].filter(Boolean);
-      return ready.length ? `${ready.join(" + ")} configured (plus browser key option)` : "Groq & Gemini Vision ready (add free key in any AI tool)";
+      const ol = capabilities?.ai?.ollama || {};
+      const ready = [
+        sk.gemini ? "Gemini server key" : "",
+        sk.groq ? "Groq server key" : "",
+        ol.available ? `Ollama local (${(ol.models || []).length} models)` : "",
+      ].filter(Boolean);
+      return ready.length ? `${ready.join(" + ")} ready` : "Add free Groq/Gemini key or run local Ollama";
     })())}
     ${row("Large-File Engine (Up to " + (rt.max_upload_mb || 150) + " MB)", true, rt.blob_relay ? "Browser pdf.js/pdf-lib + Encrypted Private Cloud Relay active" : "Direct server streaming + in-browser pdf.js/pdf-lib")}
     ${row("Microsoft Office COM (Word / Excel / PPT)", hasAnyOffice, hasAnyOffice ? `Exact native Office rendering (${["word", "excel", "powerpoint"].filter((k) => mo[k]).join(", ")})` : "Uses LibreOffice or Chrome HTML fallback")}

@@ -1,4 +1,4 @@
-"""Multi-provider Groq & Google Gemini Vision/LLM service for FreePDF Studio."""
+"""Multi-provider Groq, Google Gemini, and local Ollama Vision/LLM service for FreePDF Studio."""
 
 from __future__ import annotations
 
@@ -16,24 +16,53 @@ import pymupdf
 from PIL import Image, ImageOps
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+GEMINI_NATIVE_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
-GROQ_TEXT_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"]
+# Verified active models on live keys + standard fallback slugs
+GROQ_TEXT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"]
 GROQ_VISION_MODELS = ["qwen/qwen3.8-27b", "meta-models/muse-spark-open"]
 
-GEMINI_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
+GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+
+OLLAMA_VISION_FALLBACKS = ["llama3.2-vision", "qwen2.5vl", "gemma3", "llava"]
+OLLAMA_TEXT_FALLBACKS = ["llama3.2", "llama3.1", "qwen2.5", "gemma3", "mistral"]
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+def _clean_ollama_url(raw_url: str | None) -> str:
+    url = (raw_url or os.getenv("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        return DEFAULT_OLLAMA_URL
+    return url
+
+
+async def list_ollama_models(ollama_url: str | None = None) -> list[str]:
+    """Query local/custom Ollama daemon `/api/tags` for installed models."""
+    base = _clean_ollama_url(ollama_url)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=0.8)) as client:
+            resp = await client.get(f"{base}/api/tags")
+            if resp.status_code == 200:
+                return [m.get("name", "") for m in (resp.json().get("models") or []) if m.get("name")]
+    except Exception:
+        pass
+    return []
 
 
 def resolve_ai_candidates(
     provider: str = "auto",
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    *,
+    allow_ollama_auto: bool = False,
 ) -> list[tuple[str, str]]:
-    """Return ordered (provider_name, api_key) pairs to try based on preference and available keys."""
+    """Return ordered (provider_name, credential_or_url) pairs based on preference and available keys."""
     gk = (groq_key or os.getenv("GROQ_API_KEY") or "").strip()
     mk = (gemini_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    ol = _clean_ollama_url(ollama_url) if (ollama_url or os.getenv("OLLAMA_BASE_URL")) else ""
     pref = (provider or "auto").strip().lower()
 
     candidates: list[tuple[str, str]] = []
@@ -43,27 +72,34 @@ def resolve_ai_candidates(
     elif pref == "gemini":
         if mk:
             candidates.append(("gemini", mk))
+    elif pref == "ollama":
+        candidates.append(("ollama", ol or DEFAULT_OLLAMA_URL))
     else:
-        # Auto mode: prefer Gemini first when configured (higher TPM & native multi-image window), then Groq failover
+        # Auto mode: prefer Gemini first (high TPM + native multi-image), then Groq, then local Ollama if configured/running
         if mk:
             candidates.append(("gemini", mk))
         if gk:
             candidates.append(("groq", gk))
+        if ol or (allow_ollama_auto and not (os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))):
+            candidates.append(("ollama", ol or DEFAULT_OLLAMA_URL))
 
     if not candidates:
-        target = "Groq or Google Gemini" if pref == "auto" else pref.title()
+        if pref in ("groq", "gemini"):
+            label = "Groq" if pref == "groq" else "Google Gemini"
+            raise PermissionError(
+                f"No {label} API key configured. Click 'Add Free API Key' or set {pref.upper()}_API_KEY."
+            )
         raise PermissionError(
-            f"No {target} API key configured. Click 'AI API Keys' to add your free Groq or Gemini key."
+            "No AI provider ready. Add a free Groq / Gemini API key or start local Ollama."
         )
     return candidates
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Parse JSON safely from model output, stripping optional markdown code fences."""
+    """Parse JSON safely from model output, stripping optional markdown fences."""
     txt = (raw_text or "").strip()
     if not txt:
         raise ValueError("AI provider returned an empty response.")
-    # Strip ```json ... ``` wrappers if present
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", txt, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         txt = fence.group(1).strip()
@@ -82,6 +118,54 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     raise ValueError("Could not parse structured JSON from AI response.")
 
 
+def _messages_to_gemini_payload(
+    messages: list[dict[str, Any]],
+    *,
+    temperature: float,
+    max_tokens: int,
+    json_mode: bool,
+) -> dict[str, Any]:
+    """Convert OpenAI-style messages into Gemini Native generateContent payload."""
+    sys_parts: list[dict[str, str]] = []
+    contents: list[dict[str, Any]] = []
+
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                sys_parts.append({"text": content})
+            continue
+        gem_role = "model" if role == "assistant" else "user"
+        parts: list[dict[str, Any]] = []
+        if isinstance(content, str):
+            parts.append({"text": content})
+        elif isinstance(content, list):
+            for item in content:
+                if item.get("type") == "text":
+                    parts.append({"text": str(item.get("text") or "")})
+                elif item.get("type") == "image_url":
+                    url = str((item.get("image_url") or {}).get("url") or "")
+                    m = re.match(r"^data:([^;]+);base64,(.+)$", url, flags=re.DOTALL)
+                    if m:
+                        parts.append({"inline_data": {"mime_type": m.group(1), "data": m.group(2)}})
+        if parts:
+            contents.append({"role": gem_role, "parts": parts})
+
+    payload: dict[str, Any] = {
+        "contents": contents,
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+        },
+    }
+    if sys_parts:
+        payload["systemInstruction"] = {"parts": sys_parts}
+    if json_mode:
+        payload["generationConfig"]["responseMimeType"] = "application/json"
+    return payload
+
+
 async def call_ai_completion(
     messages: list[dict[str, Any]],
     *,
@@ -90,57 +174,136 @@ async def call_ai_completion(
     json_mode: bool = False,
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
     groq_model: str | None = None,
     gemini_model: str | None = None,
+    ollama_model: str | None = None,
     temperature: float = 0.25,
     max_tokens: int = 3200,
 ) -> dict[str, Any]:
-    """Call Groq or Gemini OpenAI-compatible chat endpoint with model/provider failover and 429 retry."""
-    candidates = resolve_ai_candidates(provider, groq_key=groq_key, gemini_key=gemini_key)
+    """Call Gemini (Native REST), Groq, or local Ollama with model/provider failover and 429 retry."""
+    candidates = resolve_ai_candidates(
+        provider,
+        groq_key=groq_key,
+        gemini_key=gemini_key,
+        ollama_url=ollama_url,
+        allow_ollama_auto=(provider == "auto"),
+    )
     last_error = "AI call failed."
 
-    timeout = httpx.Timeout(110.0, connect=15.0)
+    timeout = httpx.Timeout(120.0, connect=10.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        for prov, api_key in candidates:
-            if prov == "groq":
+        for prov, cred in candidates:
+            if prov == "gemini":
+                preferred = (gemini_model or "").strip()
+                models = [preferred, *[m for m in GEMINI_MODELS if m != preferred]] if preferred else list(GEMINI_MODELS)
+                for model in models:
+                    url = f"{GEMINI_NATIVE_BASE}/{model}:generateContent"
+                    headers = {"x-goog-api-key": cred, "Content-Type": "application/json"}
+                    use_json = json_mode
+                    for attempt in range(3):
+                        payload = _messages_to_gemini_payload(
+                            messages,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            json_mode=use_json,
+                        )
+                        try:
+                            resp = await client.post(url, headers=headers, json=payload)
+                        except httpx.HTTPError as exc:
+                            last_error = f"gemini ({model}) network error: {exc}"
+                            await asyncio.sleep(0.8 * (attempt + 1))
+                            continue
+
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            cands = data.get("candidates") or []
+                            parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                            text_out = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+                            if text_out.strip():
+                                return {
+                                    "content": text_out,
+                                    "provider": "gemini",
+                                    "model": model,
+                                    "usage": data.get("usageMetadata") or {},
+                                }
+                            last_error = f"gemini ({model}) returned empty content."
+                            break
+
+                        err_detail = resp.text[:350]
+                        try:
+                            err_detail = resp.json().get("error", {}).get("message") or err_detail
+                        except Exception:
+                            pass
+                        last_error = f"gemini ({model}) HTTP {resp.status_code}: {err_detail}"
+
+                        if resp.status_code in (401, 403):
+                            break
+                        if resp.status_code == 404 or "not found" in err_detail.lower() or "no longer available" in err_detail.lower():
+                            break
+                        if resp.status_code == 429 and attempt < 2:
+                            await asyncio.sleep(2.5 * (attempt + 1))
+                            continue
+                        if resp.status_code == 400 and use_json:
+                            use_json = False
+                            continue
+                        break
+
+                    if "HTTP 401" in last_error or "HTTP 403" in last_error:
+                        break
+                continue
+
+            if prov == "ollama":
+                base = _clean_ollama_url(cred)
+                installed = await list_ollama_models(base)
+                if not installed and not (ollama_model or "").strip():
+                    last_error = (
+                        f"Ollama not running or no models installed at {base}. "
+                        "Run `ollama serve` and pull a model (e.g. `ollama pull llama3.2-vision` or `ollama pull llama3.2`)."
+                    )
+                    continue
+                vision_hits = [m for m in installed if any(k in m.lower() for k in ("vision", "vl", "llava", "gemma3", "minicpm"))]
+                preferred = (ollama_model or "").strip()
+                if preferred:
+                    models = [preferred]
+                elif needs_vision:
+                    models = vision_hits or installed or OLLAMA_VISION_FALLBACKS
+                else:
+                    models = installed or OLLAMA_TEXT_FALLBACKS
+                url = f"{base}/v1/chat/completions"
+                headers = {"Authorization": "Bearer ollama", "Content-Type": "application/json"}
+            else:
+                # Groq
                 url = GROQ_API_URL
                 defaults = GROQ_VISION_MODELS if needs_vision else GROQ_TEXT_MODELS
                 preferred = (groq_model or "").strip()
                 models = [preferred, *[m for m in defaults if m != preferred]] if preferred else list(defaults)
-            else:
-                url = GEMINI_OPENAI_URL
-                preferred = (gemini_model or "").strip()
-                models = [preferred, *[m for m in GEMINI_MODELS if m != preferred]] if preferred else list(GEMINI_MODELS)
-
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            }
+                headers = {"Authorization": f"Bearer {cred}", "Content-Type": "application/json"}
 
             for model in models:
-                payload: dict[str, Any] = {
+                payload = {
                     "model": model,
                     "messages": messages,
                     "temperature": temperature,
                     "max_tokens": max_tokens,
                 }
-                if json_mode:
+                if json_mode and prov != "ollama":
                     payload["response_format"] = {"type": "json_object"}
 
                 for attempt in range(3):
                     try:
                         resp = await client.post(url, headers=headers, json=payload)
                     except httpx.HTTPError as exc:
-                        last_error = f"{prov} network error: {exc}"
+                        last_error = f"{prov} ({model}) network error: {exc}"
+                        if prov == "ollama":
+                            break
                         await asyncio.sleep(1.0 * (attempt + 1))
                         continue
 
                     if resp.status_code == 200:
                         data = resp.json()
                         choices = data.get("choices") or []
-                        content = ""
-                        if choices:
-                            content = choices[0].get("message", {}).get("content", "") or ""
+                        content = choices[0].get("message", {}).get("content", "") or "" if choices else ""
                         if not content.strip():
                             last_error = f"{prov}/{model} returned blank output."
                             break
@@ -151,7 +314,7 @@ async def call_ai_completion(
                             "usage": data.get("usage") or {},
                         }
 
-                    err_detail = resp.text[:400]
+                    err_detail = resp.text[:350]
                     try:
                         err_json = resp.json()
                         err_detail = (
@@ -164,12 +327,10 @@ async def call_ai_completion(
                     last_error = f"{prov} ({model}) HTTP {resp.status_code}: {err_detail}"
 
                     if resp.status_code in (401, 403):
-                        # Invalid key for this provider -> stop trying other models on this key, move to next provider
                         break
                     if resp.status_code == 404 or "not found" in err_detail.lower() or "decommissioned" in err_detail.lower():
-                        # Try next model in fallback chain
                         break
-                    if resp.status_code == 429:
+                    if resp.status_code == 429 and attempt < 2:
                         wait_sec = 2.5 * (attempt + 1)
                         ra = resp.headers.get("retry-after")
                         if ra:
@@ -177,18 +338,14 @@ async def call_ai_completion(
                                 wait_sec = min(10.0, max(1.0, float(ra)))
                             except ValueError:
                                 pass
-                        if attempt < 2:
-                            await asyncio.sleep(wait_sec)
-                            continue
-                        break
-                    if resp.status_code == 400 and json_mode:
-                        # Some preview vision models reject response_format json_object; retry once cleanly without it
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    if resp.status_code == 400 and payload.get("response_format"):
                         payload.pop("response_format", None)
-                        json_mode = False
                         continue
                     break
 
-                if last_error and ("HTTP 401" in last_error or "HTTP 403" in last_error):
+                if prov != "ollama" and ("HTTP 401" in last_error or "HTTP 403" in last_error):
                     break
 
     raise RuntimeError(last_error)
@@ -216,48 +373,14 @@ def _encode_pil_for_vision(im: Image.Image, max_edge: int = 1280) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
-def render_vision_frames(
-    paths: list[Path],
-    *,
-    max_pages: int = 12,
-    dpi: int = 135,
-) -> list[dict[str, Any]]:
-    """Collect normalized JPEG data-URLs from uploaded images and/or scanned PDF pages."""
-    frames: list[dict[str, Any]] = []
-    for p in paths:
-        if len(frames) >= max_pages:
-            break
-        ext = p.suffix.lower()
-        if ext in _IMAGE_EXTS:
-            with Image.open(p) as im:
-                frames.append({
-                    "page": len(frames) + 1,
-                    "source": p.name,
-                    "data_url": _encode_pil_for_vision(im),
-                })
-        elif ext == ".pdf":
-            with pymupdf.open(p) as doc:
-                if doc.needs_pass:
-                    raise ValueError(f"PDF '{p.name}' is password-protected. Unlock it first.")
-                for idx, page in enumerate(doc):
-                    if len(frames) >= max_pages:
-                        break
-                    pix = page.get_pixmap(dpi=dpi, alpha=False)
-                    with Image.frombytes("RGB", [pix.width, pix.height], pix.samples) as im:
-                        frames.append({
-                            "page": idx + 1,
-                            "source": p.name,
-                            "data_url": _encode_pil_for_vision(im),
-                        })
-    return frames
-
-
 async def extract_pages_hybrid(
     paths: list[Path],
     *,
     provider: str = "auto",
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
     max_vision_pages: int = 10,
     force_vision: bool = False,
 ) -> dict[str, Any]:
@@ -279,7 +402,7 @@ async def extract_pages_hybrid(
             with pymupdf.open(p) as doc:
                 if doc.needs_pass:
                     raise ValueError(f"PDF '{p.name}' is password-protected. Unlock it first.")
-                for idx, page in enumerate(doc):
+                for _idx, page in enumerate(doc):
                     raw_txt = (page.get_text("text") or "").strip()
                     pno = len(pages_out) + 1
                     needs_scan_ai = force_vision or len(raw_txt) < 40
@@ -301,8 +424,13 @@ async def extract_pages_hybrid(
         raise ValueError("No readable pages or images found.")
 
     if vision_queue:
-        # Check whether Gemini is selected/available so we pick safe batch size (1-2 on Groq free 8K TPM, 3 on Gemini)
-        candidates = resolve_ai_candidates(provider, groq_key=groq_key, gemini_key=gemini_key)
+        candidates = resolve_ai_candidates(
+            provider,
+            groq_key=groq_key,
+            gemini_key=gemini_key,
+            ollama_url=ollama_url,
+            allow_ollama_auto=True,
+        )
         batch_size = 3 if candidates[0][0] == "gemini" else 1
         page_lookup = {entry["page"]: entry for entry in pages_out}
 
@@ -328,6 +456,8 @@ async def extract_pages_hybrid(
                 needs_vision=True,
                 groq_key=groq_key,
                 gemini_key=gemini_key,
+                ollama_url=ollama_url,
+                ollama_model=ollama_model,
                 max_tokens=2600,
                 temperature=0.15,
             )
@@ -338,7 +468,6 @@ async def extract_pages_hybrid(
                 entry = page_lookup[batch[0]["page"]]
                 entry["text"] = f"{entry['text']}\n\n{txt}".strip() if entry["text"] else txt
             else:
-                # Split by "### Page X" markers or assign cleanly
                 chunks = re.split(r"(?:^|\n)#{1,3}\s*Page\s+(\d+)\b[^\n]*", txt, flags=re.IGNORECASE)
                 assigned = set()
                 if len(chunks) >= 3:
@@ -365,7 +494,7 @@ async def extract_pages_hybrid(
 
 
 def _rank_relevant_pages(pages: list[dict[str, Any]], query: str, top_k: int = 6, max_chars: int = 10000) -> str:
-    """Rank extracted pages against user query via lightweight token scoring for TPM-safe Q&A."""
+    """Rank extracted pages against user query via lightweight token scoring."""
     tokens = {w.lower() for w in re.findall(r"[A-Za-z0-9]{2,}", query or "")}
     scored: list[tuple[int, int, str]] = []
     for p in pages:
@@ -379,7 +508,6 @@ def _rank_relevant_pages(pages: list[dict[str, Any]], query: str, top_k: int = 6
     if not scored:
         return ""
 
-    # Keep highest scoring pages; fallback to earliest pages when scores tie at 0
     scored.sort(key=lambda item: (-item[0], item[1]))
     chosen = sorted(scored[:top_k], key=lambda item: item[1])
 
@@ -421,8 +549,10 @@ async def analyze_concept_structured(
     provider: str = "auto",
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
 ) -> dict[str, Any]:
-    """Turn raw extracted image/PDF notes into deeply analyzed, presentation/document-ready structured JSON."""
+    """Turn extracted image/PDF notes into analyzed, export-ready structured JSON."""
     combined = _collapse_pages_text(pages, max_chars=15000)
     if not combined.strip():
         raise ValueError("No text or visual content could be extracted from the uploaded file(s).")
@@ -467,6 +597,8 @@ EXTRACTED CONTENT:
         json_mode=True,
         groq_key=groq_key,
         gemini_key=gemini_key,
+        ollama_url=ollama_url,
+        ollama_model=ollama_model,
         max_tokens=3400,
     )
     concept = _extract_json_object(res["content"])
@@ -494,6 +626,8 @@ async def summarize_pages(
     provider: str = "auto",
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
 ) -> dict[str, Any]:
     """Summarize PDF pages cleanly with map-reduce chunking on long PDFs."""
     full_text = _collapse_pages_text(pages, max_chars=36000)
@@ -513,6 +647,8 @@ async def summarize_pages(
                 provider=provider,
                 groq_key=groq_key,
                 gemini_key=gemini_key,
+                ollama_url=ollama_url,
+                ollama_model=ollama_model,
                 max_tokens=1400,
             )
             partial_notes.append(r["content"].strip())
@@ -544,6 +680,8 @@ async def summarize_pages(
         json_mode=True,
         groq_key=groq_key,
         gemini_key=gemini_key,
+        ollama_url=ollama_url,
+        ollama_model=ollama_model,
         max_tokens=3200,
     )
     concept = _extract_json_object(res["content"])
@@ -562,6 +700,8 @@ async def translate_pages(
     provider: str = "auto",
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
 ) -> dict[str, Any]:
     """Translate extracted pages into target language cleanly while preserving headings and bullets."""
     non_empty = [p for p in pages if (p.get("text") or "").strip()]
@@ -571,7 +711,6 @@ async def translate_pages(
     translated_sections: list[dict[str, Any]] = []
     last_prov = ""
     last_model = ""
-    # Process in <= 3,500 char batches for clean pacing within free-tier TPM limits
     batch: list[dict[str, Any]] = []
     batch_chars = 0
 
@@ -592,6 +731,8 @@ async def translate_pages(
             provider=provider,
             groq_key=groq_key,
             gemini_key=gemini_key,
+            ollama_url=ollama_url,
+            ollama_model=ollama_model,
             temperature=0.15,
             max_tokens=3000,
         )
@@ -642,6 +783,8 @@ async def generate_questions_from_pages(
     provider: str = "auto",
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
 ) -> dict[str, Any]:
     """Generate structured exam questions / flashcards + downloadable concept sheet."""
     combined = _collapse_pages_text(pages, max_chars=14000)
@@ -680,12 +823,13 @@ SOURCE MATERIAL:
         json_mode=True,
         groq_key=groq_key,
         gemini_key=gemini_key,
+        ollama_url=ollama_url,
+        ollama_model=ollama_model,
         max_tokens=3400,
     )
     quiz = _extract_json_object(res["content"])
     questions = quiz.get("questions") or []
 
-    # Map cleanly into unified export schema so user can export directly as PDF/DOCX/PPTX/XLSX/PDF-A!
     q_sections = []
     answer_rows = []
     for i, q in enumerate(questions, start=1):
@@ -720,6 +864,8 @@ async def chat_with_pages(
     provider: str = "auto",
     groq_key: str | None = None,
     gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
 ) -> dict[str, Any]:
     """Answer user Q&A grounded in ranked PDF/image excerpts with page citations."""
     q = (question or "").strip()
@@ -756,6 +902,8 @@ async def chat_with_pages(
         provider=provider,
         groq_key=groq_key,
         gemini_key=gemini_key,
+        ollama_url=ollama_url,
+        ollama_model=ollama_model,
         temperature=0.25,
         max_tokens=2000,
     )

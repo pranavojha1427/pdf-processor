@@ -27,6 +27,7 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
   const maxBytes = getMaxUploadBytes(capabilities);
   const maxMbLabel = Math.round(maxBytes / (1024 * 1024));
   const serverKeys = capabilities?.ai?.server_keys || {};
+  const serverOllama = capabilities?.ai?.ollama || {};
 
   let settings = getAiSettings();
   let files = [];
@@ -41,7 +42,12 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
 
   function hasAnyKey() {
     return Boolean(
-      settings.groqKey || settings.geminiKey || serverKeys.groq || serverKeys.gemini
+      settings.groqKey ||
+      settings.geminiKey ||
+      settings.ollamaUrl ||
+      serverKeys.groq ||
+      serverKeys.gemini ||
+      serverOllama.available
     );
   }
 
@@ -49,18 +55,23 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
     const active = [];
     if (settings.geminiKey || serverKeys.gemini) active.push("Gemini");
     if (settings.groqKey || serverKeys.groq) active.push("Groq");
+    if (serverOllama.available || settings.ollamaUrl) active.push("Ollama");
     if (!active.length) return "Add Free API Key";
     return `Ready: ${active.join(" + ")}`;
   }
 
   function buildSidebarControlsHtml() {
+    const ollamaLabel = serverOllama.available
+      ? `Ollama Local (Ready: ${(serverOllama.models || []).slice(0, 2).join(", ") || "running"})`
+      : "Ollama (Local PC Offline — Free)";
     const provSelect = `
       <div class="form-field">
         <label class="form-label" for="ai-provider">AI Engine</label>
         <select class="select" id="ai-provider">
-          <option value="auto" ${settings.provider === "auto" ? "selected" : ""}>Auto (Gemini + Groq failover)</option>
+          <option value="auto" ${settings.provider === "auto" ? "selected" : ""}>Auto (Gemini + Groq + Ollama)</option>
           <option value="gemini" ${settings.provider === "gemini" ? "selected" : ""}>Google Gemini (Vision + Long PDF)</option>
-          <option value="groq" ${settings.provider === "groq" ? "selected" : ""}>Groq (Llama 3.3 &amp; Qwen Vision)</option>
+          <option value="groq" ${settings.provider === "groq" ? "selected" : ""}>Groq (GPT-OSS 120B &amp; Qwen Vision)</option>
+          <option value="ollama" ${settings.provider === "ollama" ? "selected" : ""}>${escapeHtml(ollamaLabel)}</option>
         </select>
       </div>
     `;
@@ -214,19 +225,32 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
       <div class="ai-key-grid">
         <div>
           <label class="form-label" for="ai-groq-key">Groq API Key (Free at console.groq.com)</label>
-          <input class="input" type="password" id="ai-groq-key" value="${escapeHtml(settings.groqKey)}" placeholder="${serverKeys.groq ? "Using server key (or override here: gsk_...)" : "gsk_..."}" />
+          <input class="input" type="password" id="ai-groq-key" value="${escapeHtml(settings.groqKey)}" placeholder="${serverKeys.groq ? "Server key active (optional override: gsk_...)" : "gsk_..."}" />
         </div>
         <div>
           <label class="form-label" for="ai-gemini-key">Google Gemini Key (Free at aistudio.google.com)</label>
-          <input class="input" type="password" id="ai-gemini-key" value="${escapeHtml(settings.geminiKey)}" placeholder="${serverKeys.gemini ? "Using server key (or override here: AIza...)" : "AIza..."}" />
+          <input class="input" type="password" id="ai-gemini-key" value="${escapeHtml(settings.geminiKey)}" placeholder="${serverKeys.gemini ? "Server key active (optional override)" : "Gemini API key"}" />
         </div>
         <div class="ai-key-actions">
-          <button type="button" class="btn btn-primary btn-sm" id="ai-save-keys">Save Keys</button>
+          <button type="button" class="btn btn-primary btn-sm" id="ai-save-keys">Save Settings</button>
           <button type="button" class="btn btn-secondary btn-sm" id="ai-clear-keys">Clear</button>
         </div>
       </div>
+      <div class="ai-key-grid" style="margin-top:10px;">
+        <div>
+          <label class="form-label" for="ai-ollama-url">Ollama Base URL (Local offline / optional)</label>
+          <input class="input" type="text" id="ai-ollama-url" value="${escapeHtml(settings.ollamaUrl)}" placeholder="${escapeHtml(serverOllama.url || "http://127.0.0.1:11434")}" />
+        </div>
+        <div>
+          <label class="form-label" for="ai-ollama-model">Ollama Model Override (optional)</label>
+          <input class="input" type="text" id="ai-ollama-model" value="${escapeHtml(settings.ollamaModel)}" placeholder="${escapeHtml((serverOllama.models || [])[0] || "llama3.2-vision / qwen2.5vl")}" />
+        </div>
+        <div style="font-size:12px;color:var(--text-muted);align-self:center;">
+          ${serverOllama.available ? `Ollama detected (${(serverOllama.models || []).length} model(s))` : "No API key needed locally with Ollama"}
+        </div>
+      </div>
       <div style="font-size:12px;color:var(--text-muted);margin-top:8px;">
-        Keys entered here are stored only in your browser&apos;s local storage and forwarded strictly with your AI requests.
+        Overrides entered here are stored only in your browser&apos;s local storage and forwarded strictly with your AI requests.
       </div>
     </div>
 
@@ -271,6 +295,8 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
   const keyBadge = root.querySelector("#ai-key-badge-text");
   const groqInput = root.querySelector("#ai-groq-key");
   const geminiInput = root.querySelector("#ai-gemini-key");
+  const ollamaUrlInput = root.querySelector("#ai-ollama-url");
+  const ollamaModelInput = root.querySelector("#ai-ollama-model");
   const provSelectEl = root.querySelector("#ai-provider");
   const dz = root.querySelector("#ai-dropzone");
   const fileInput = root.querySelector("#ai-file-input");
@@ -296,6 +322,8 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
       provider: provSelectEl.value,
       groqKey: groqInput.value,
       geminiKey: geminiInput.value,
+      ollamaUrl: ollamaUrlInput.value,
+      ollamaModel: ollamaModelInput.value,
     });
     syncKeyIndicators();
     keyDrawerOpen = false;
@@ -306,9 +334,11 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
   root.querySelector("#ai-clear-keys").addEventListener("click", () => {
     groqInput.value = "";
     geminiInput.value = "";
-    settings = saveAiSettings({ provider: provSelectEl.value, groqKey: "", geminiKey: "" });
+    ollamaUrlInput.value = "";
+    ollamaModelInput.value = "";
+    settings = saveAiSettings({ provider: provSelectEl.value, groqKey: "", geminiKey: "", ollamaUrl: "", ollamaModel: "" });
     syncKeyIndicators();
-    showToast("Saved browser API keys cleared.", "info");
+    showToast("Saved browser API settings cleared.", "info");
   });
 
   provSelectEl.addEventListener("change", () => {
@@ -519,8 +549,10 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
         provider: provSelectEl.value,
         groqKey: groqInput.value,
         geminiKey: geminiInput.value,
+        ollamaUrl: ollamaUrlInput.value,
+        ollamaModel: ollamaModelInput.value,
       });
-      if (!hasAnyKey()) {
+      if (!hasAnyKey() && provSelectEl.value !== "ollama") {
         keyDrawerOpen = true;
         keyDrawer.classList.remove("hidden");
         return showToast("Add a free Groq or Google Gemini API key first.", "error");
@@ -563,6 +595,8 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
           },
           groqKey: settings.groqKey,
           geminiKey: settings.geminiKey,
+          ollamaUrl: settings.ollamaUrl,
+          ollamaModel: settings.ollamaModel,
         });
         cachedPages = resp.pages || null;
         renderStructuredOutput(resp);
@@ -642,8 +676,10 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
         provider: provSelectEl.value,
         groqKey: groqInput.value,
         geminiKey: geminiInput.value,
+        ollamaUrl: ollamaUrlInput.value,
+        ollamaModel: ollamaModelInput.value,
       });
-      if (!hasAnyKey()) {
+      if (!hasAnyKey() && provSelectEl.value !== "ollama") {
         keyDrawerOpen = true;
         keyDrawer.classList.remove("hidden");
         return showToast("Add a free Groq or Google Gemini API key first.", "error");
@@ -673,6 +709,8 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
           },
           groqKey: settings.groqKey,
           geminiKey: settings.geminiKey,
+          ollamaUrl: settings.ollamaUrl,
+          ollamaModel: settings.ollamaModel,
         });
         if (resp.pages) cachedPages = resp.pages;
         chatHistory.push({ role: "assistant", content: resp.answer || "", model: resp.model });

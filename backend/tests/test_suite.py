@@ -836,11 +836,16 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
         st_data = st.json()
         self.assertIn("groq", st_data["providers"])
         self.assertIn("gemini", st_data["providers"])
+        self.assertIn("ollama", st_data["providers"])
 
-        cands = resolve_ai_candidates("auto", groq_key="gsk_demo", gemini_key="AIza_demo")
+        cands = resolve_ai_candidates("auto", groq_key="gsk_demo", gemini_key="AIza_demo", allow_ollama_auto=False)
         self.assertEqual(cands[0][0], "gemini")
         self.assertEqual(cands[1][0], "groq")
         self.assertEqual(resolve_ai_candidates("groq", groq_key="gsk_demo", gemini_key="AIza_demo"), [("groq", "gsk_demo")])
+        self.assertEqual(
+            resolve_ai_candidates("ollama", ollama_url="http://127.0.0.1:11434"),
+            [("ollama", "http://127.0.0.1:11434")],
+        )
 
         # Missing API key returns clear 403 error
         prev_gk = os.environ.pop("GROQ_API_KEY", None)
@@ -858,7 +863,7 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             if prev_mk is not None:
                 os.environ["GEMINI_API_KEY"] = prev_mk
 
-        # 2. Mock Groq Vision + Text completion and test full Concept + Multi-format Export pipeline
+        # 2. Mock Groq Vision, Gemini Native generateContent, and Ollama local completions
         concept_json = {
             "title": "Fourier Transform Fundamentals",
             "subtitle": "Handwritten Lecture Notes Conversion",
@@ -878,18 +883,49 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             "takeaways": ["Converts convolution into multiplication"],
         }
 
+        async def fake_get(self_client, url, headers=None, **kwargs):
+            req = httpx.Request("GET", url)
+            if "/api/tags" in url:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={"models": [{"name": "llama3.2-vision:latest"}, {"name": "qwen2.5:7b"}]},
+                )
+            return httpx.Response(404, request=req, json={"error": "not found"})
+
         async def fake_post(self_client, url, headers=None, json=None, **kwargs):
+            req = httpx.Request("POST", url)
+            if "generativelanguage.googleapis.com" in url:
+                contents = (json or {}).get("contents", [])
+                has_img = any(
+                    isinstance(c.get("parts"), list) and any("inlineData" in p for p in c["parts"])
+                    for c in contents
+                )
+                body_text = (
+                    "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt"
+                    if has_img
+                    else __import__("json").dumps(concept_json)
+                )
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={"candidates": [{"content": {"parts": [{"text": body_text}]}}]},
+                )
+
             model = (json or {}).get("model", "")
             msgs = (json or {}).get("messages", [])
             has_img = any(
                 isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
                 for m in msgs
             )
-            body_text = "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt" if has_img else __import__("json").dumps(concept_json)
-            req = httpx.Request("POST", url)
+            body_text = (
+                "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt"
+                if has_img
+                else __import__("json").dumps(concept_json)
+            )
             return httpx.Response(200, request=req, json={"model": model, "choices": [{"message": {"content": body_text}}]})
 
-        with patch("httpx.AsyncClient.post", new=fake_post):
+        with patch("httpx.AsyncClient.get", new=fake_get), patch("httpx.AsyncClient.post", new=fake_post):
             r_an = self.client.post(
                 "/api/ai/analyze",
                 files=[("files", ("notes.png", self.png_bytes, "image/png"))],
@@ -902,7 +938,7 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             self.assertEqual(payload["analysis"]["title"], "Fourier Transform Fundamentals")
             self.assertEqual(payload["vision_pages_processed"], 1)
 
-            # Test multi-turn Chat using cached_pages_json
+            # Test multi-turn Chat using Gemini Native generateContent endpoint
             r_chat = self.client.post(
                 "/api/ai/analyze",
                 data={
@@ -911,10 +947,21 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
                     "question": "What is the Fourier transform?",
                     "cached_pages_json": json.dumps(payload["pages"]),
                 },
-                headers={"X-Gemini-Key": "AIza_mock_valid"},
+                headers={"X-Gemini-Key": "AQ.mock_valid"},
             )
             self.assertEqual(r_chat.status_code, 200, r_chat.text)
             self.assertEqual(r_chat.json()["provider"], "gemini")
+
+            # Test local Ollama Concept conversion without cloud API keys
+            r_ol = self.client.post(
+                "/api/ai/analyze",
+                files=[("files", ("notes.png", self.png_bytes, "image/png"))],
+                data={"task": "concept", "provider": "ollama"},
+                headers={"X-Ollama-Url": "http://127.0.0.1:11434", "X-Ollama-Model": "llama3.2-vision:latest"},
+            )
+            self.assertEqual(r_ol.status_code, 200, r_ol.text)
+            self.assertEqual(r_ol.json()["provider"], "ollama")
+            self.assertEqual(r_ol.json()["analysis"]["title"], "Fourier Transform Fundamentals")
 
         # 3. Export structured analysis cleanly to ALL target formats: PDF, DOCX, PPTX, PDF/A, XLSX, MD
         for fmt in ("pdf", "docx", "pptx", "pdfa", "xlsx", "md"):

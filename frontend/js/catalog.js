@@ -633,7 +633,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "ai-concept-converter",
             name: "Image / Concept AI",
-            desc: "Read handwritten notes, images, or scans via Groq/Gemini Vision, analyze concepts, and export to PDF, Word, PPT, PDF/A, or Excel.",
+            desc: "Read handwritten notes, images, or scans via Groq/Gemini/Ollama Vision, analyze concepts, and export to PDF, Word, PPT, PDF/A, or Excel.",
             workspace: "ai",
             mode: "concept",
             accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff",
@@ -655,7 +655,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "chat-with-pdf",
             name: "Chat with PDF",
-            desc: "Interactive multi-turn Q&A with page citations powered by Groq & Google Gemini.",
+            desc: "Interactive multi-turn Q&A with page citations powered by Groq, Gemini & Ollama.",
             workspace: "ai",
             mode: "chat",
             accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp",

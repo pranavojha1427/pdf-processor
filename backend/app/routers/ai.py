@@ -16,12 +16,22 @@ router = APIRouter(prefix="/api/ai", tags=["ai"])
 
 
 @router.get("/status")
-def ai_status() -> dict[str, Any]:
+async def ai_status(x_ollama_url: str | None = Header(default=None)) -> dict[str, Any]:
+    ollama_models = (
+        await ai_engine.list_ollama_models(x_ollama_url)
+        if x_ollama_url or not os.getenv("VERCEL")
+        else []
+    )
     return {
-        "providers": ["auto", "gemini", "groq"],
+        "providers": ["auto", "gemini", "groq", "ollama"],
         "server_keys": {
             "groq": bool((os.getenv("GROQ_API_KEY") or "").strip()),
             "gemini": bool((os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()),
+        },
+        "ollama": {
+            "available": bool(ollama_models),
+            "url": (x_ollama_url or os.getenv("OLLAMA_BASE_URL") or ai_engine.DEFAULT_OLLAMA_URL),
+            "models": ollama_models,
         },
         "models": {
             "groq_text": ai_engine.GROQ_TEXT_MODELS,
@@ -48,11 +58,19 @@ async def ai_analyze_endpoint(
     force_vision: bool = Form(default=False),
     x_groq_key: str | None = Header(default=None),
     x_gemini_key: str | None = Header(default=None),
+    x_ollama_url: str | None = Header(default=None),
+    x_ollama_model: str | None = Header(default=None),
 ):
     """Run AI Vision/Text analysis, Q&A, summary, translation, or quiz generation."""
     try:
-        # Verify keys up front before scanning large PDFs or images
-        ai_engine.resolve_ai_candidates(provider, groq_key=x_groq_key, gemini_key=x_gemini_key)
+        # Verify keys / provider readiness up front before scanning large PDFs or images
+        ai_engine.resolve_ai_candidates(
+            provider,
+            groq_key=x_groq_key,
+            gemini_key=x_gemini_key,
+            ollama_url=x_ollama_url,
+            allow_ollama_auto=True,
+        )
 
         pages: list[dict[str, Any]]
         vision_pages_processed = 0
@@ -66,18 +84,27 @@ async def ai_analyze_endpoint(
                 await save_upload(f, job_dir, f"{i:03d}_{f.filename or 'input.pdf'}")
                 for i, f in enumerate(files)
             ]
-            # Validate page extraction & vision reading
             is_concept_task = task in ("concept", "assistant")
             extracted = await ai_engine.extract_pages_hybrid(
                 saved,
                 provider=provider,
                 groq_key=x_groq_key,
                 gemini_key=x_gemini_key,
+                ollama_url=x_ollama_url,
+                ollama_model=x_ollama_model,
                 max_vision_pages=10 if is_concept_task else 8,
                 force_vision=force_vision or (task == "concept"),
             )
             pages = extracted["pages"]
             vision_pages_processed = extracted["vision_pages_processed"]
+
+        kwargs = {
+            "provider": provider,
+            "groq_key": x_groq_key,
+            "gemini_key": x_gemini_key,
+            "ollama_url": x_ollama_url,
+            "ollama_model": x_ollama_model,
+        }
 
         if task == "chat":
             hist = json.loads(history_json) if history_json else []
@@ -85,9 +112,7 @@ async def ai_analyze_endpoint(
                 pages,
                 question=question,
                 history=hist,
-                provider=provider,
-                groq_key=x_groq_key,
-                gemini_key=x_gemini_key,
+                **kwargs,
             )
             return {
                 **chat_res,
@@ -96,41 +121,19 @@ async def ai_analyze_endpoint(
             }
 
         if task == "summarize":
-            res = await ai_engine.summarize_pages(
-                pages,
-                style=summary_style,
-                custom_focus=instructions,
-                provider=provider,
-                groq_key=x_groq_key,
-                gemini_key=x_gemini_key,
-            )
+            res = await ai_engine.summarize_pages(pages, style=summary_style, custom_focus=instructions, **kwargs)
         elif task == "translate":
-            res = await ai_engine.translate_pages(
-                pages,
-                target_language=target_language,
-                provider=provider,
-                groq_key=x_groq_key,
-                gemini_key=x_gemini_key,
-            )
+            res = await ai_engine.translate_pages(pages, target_language=target_language, **kwargs)
         elif task == "questions":
             res = await ai_engine.generate_questions_from_pages(
                 pages,
                 question_type=question_type,
                 count=question_count,
                 difficulty=difficulty,
-                provider=provider,
-                groq_key=x_groq_key,
-                gemini_key=x_gemini_key,
+                **kwargs,
             )
         else:
-            # Handles both `concept` (Image/Notes -> Concept -> Any Format) and `assistant`
-            res = await ai_engine.analyze_concept_structured(
-                pages,
-                instructions=instructions,
-                provider=provider,
-                groq_key=x_groq_key,
-                gemini_key=x_gemini_key,
-            )
+            res = await ai_engine.analyze_concept_structured(pages, instructions=instructions, **kwargs)
 
         res["markdown"] = ai_export.format_analysis_markdown(res["analysis"])
         res["vision_pages_processed"] = vision_pages_processed

@@ -7,11 +7,22 @@ import json
 import os
 import shutil
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+if not (os.getenv("VERCEL") or os.getenv("VERCEL_ENV")):
+    for _env_file in (Path(__file__).resolve().parents[2] / ".env.local", Path(__file__).resolve().parents[2] / ".env"):
+        if _env_file.is_file():
+            for _line in _env_file.read_text(encoding="utf-8").splitlines():
+                _s = _line.strip()
+                if not _s or _s.startswith("#") or "=" not in _s:
+                    continue
+                _k, _v = _s.split("=", 1)
+                os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
 from .core.blob_relay import delete_blobs, stream_blob_to_file, validate_blob_url
 from .core.config import FRONTEND_DIR

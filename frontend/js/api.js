@@ -349,17 +349,21 @@ export function getAiSettings() {
       provider: raw.provider || "auto",
       groqKey: raw.groqKey || "",
       geminiKey: raw.geminiKey || "",
+      ollamaUrl: raw.ollamaUrl || "",
+      ollamaModel: raw.ollamaModel || "",
     };
   } catch {
-    return { provider: "auto", groqKey: "", geminiKey: "" };
+    return { provider: "auto", groqKey: "", geminiKey: "", ollamaUrl: "", ollamaModel: "" };
   }
 }
 
-export function saveAiSettings({ provider, groqKey, geminiKey }) {
+export function saveAiSettings({ provider, groqKey, geminiKey, ollamaUrl, ollamaModel }) {
   const next = {
     provider: provider || "auto",
     groqKey: String(groqKey || "").trim(),
     geminiKey: String(geminiKey || "").trim(),
+    ollamaUrl: String(ollamaUrl || "").trim(),
+    ollamaModel: String(ollamaModel || "").trim(),
   };
   try {
     localStorage.setItem(AI_SETTINGS_STORAGE_KEY, JSON.stringify(next));
@@ -367,13 +371,17 @@ export function saveAiSettings({ provider, groqKey, geminiKey }) {
   return next;
 }
 
-export async function postAiAnalyze(formData, { onProgress = null, groqKey = "", geminiKey = "" } = {}) {
+export async function postAiAnalyze(formData, { onProgress = null, groqKey = "", geminiKey = "", ollamaUrl = "", ollamaModel = "" } = {}) {
   const settings = getAiSettings();
   const gk = String(groqKey || settings.groqKey || "").trim();
   const mk = String(geminiKey || settings.geminiKey || "").trim();
+  const ou = String(ollamaUrl || settings.ollamaUrl || "").trim();
+  const om = String(ollamaModel || settings.ollamaModel || "").trim();
   const extraHeaders = {};
   if (gk) extraHeaders["X-Groq-Key"] = gk;
   if (mk) extraHeaders["X-Gemini-Key"] = mk;
+  if (ou) extraHeaders["X-Ollama-Url"] = ou;
+  if (om) extraHeaders["X-Ollama-Model"] = om;
   return postFormJson("/api/ai/analyze", formData, { onProgress, extraHeaders });
 }
 
