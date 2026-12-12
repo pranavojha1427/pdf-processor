@@ -14,24 +14,30 @@ router = APIRouter(prefix="/api/convert", tags=["convert"])
 
 
 @router.post("/pdf-to-word")
-async def pdf_to_word_endpoint(file: UploadFile = File(...)):
+async def pdf_to_word_endpoint(
+    file: UploadFile = File(...),
+    mode: str = Form(default="flow"),
+):
     try:
         job_dir = make_job_dir("p2doc")
         src = await save_upload(file, job_dir)
         out = job_dir / f"{src.stem}.docx"
-        conv_svc.pdf_to_word(src, out)
+        conv_svc.pdf_to_word(src, out, mode=mode)
         return file_download(out, out.name)
     except Exception as exc:
         raise_mapped_error(exc)
 
 
 @router.post("/pdf-to-excel")
-async def pdf_to_excel_endpoint(file: UploadFile = File(...)):
+async def pdf_to_excel_endpoint(
+    file: UploadFile = File(...),
+    mode: str = Form(default="smart"),
+):
     try:
         job_dir = make_job_dir("p2xls")
         src = await save_upload(file, job_dir)
         out = job_dir / f"{src.stem}.xlsx"
-        conv_svc.pdf_to_excel(src, out)
+        conv_svc.pdf_to_excel(src, out, mode=mode)
         return file_download(out, out.name)
     except Exception as exc:
         raise_mapped_error(exc)

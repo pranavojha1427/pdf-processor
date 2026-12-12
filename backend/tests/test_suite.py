@@ -360,20 +360,39 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
         self.assertTrue(r_scan.content.startswith(b"%PDF-"))
 
     def test_06_conversions_suite(self) -> None:
-        # PDF -> Word / Excel / PPT
-        w = self.client.post("/api/convert/pdf-to-word", files={"file": ("doc.pdf", self.pdf3, "application/pdf")})
-        self.assertEqual(w.status_code, 200, w.text)
-        with zipfile.ZipFile(io.BytesIO(w.content)) as zf:
-            doc_xml = zf.read("word/document.xml").decode("utf-8")
-            self.assertIn("Page One", doc_xml)
+        # PDF -> Word (flow and exact) / Excel (smart and tables_only) / PPT (editable and visual)
+        for w_mode in ("flow", "exact"):
+            w = self.client.post(
+                "/api/convert/pdf-to-word",
+                files={"file": ("doc.pdf", self.pdf3, "application/pdf")},
+                data={"mode": w_mode},
+            )
+            self.assertEqual(w.status_code, 200, w.text)
+            with zipfile.ZipFile(io.BytesIO(w.content)) as zf:
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+                self.assertIn("Page One", doc_xml)
+                self.assertIn("<w:tbl>", doc_xml)
+                self.assertIn("Widget", doc_xml)
+                # Ensure table text was not duplicated outside table
+                self.assertEqual(doc_xml.count("Widget"), 1, f"Duplicate table text in mode={w_mode}")
 
-        xl = self.client.post("/api/convert/pdf-to-excel", files={"file": ("doc.pdf", self.pdf3, "application/pdf")})
-        self.assertEqual(xl.status_code, 200)
-        self.assertTrue(zipfile.is_zipfile(io.BytesIO(xl.content)))
+        for xl_mode in ("smart", "tables_only"):
+            xl = self.client.post(
+                "/api/convert/pdf-to-excel",
+                files={"file": ("doc.pdf", self.pdf3, "application/pdf")},
+                data={"mode": xl_mode},
+            )
+            self.assertEqual(xl.status_code, 200, xl.text)
+            self.assertTrue(zipfile.is_zipfile(io.BytesIO(xl.content)))
 
-        ppt = self.client.post("/api/convert/pdf-to-ppt", files={"file": ("doc.pdf", self.pdf3, "application/pdf")})
-        self.assertEqual(ppt.status_code, 200)
-        self.assertTrue(zipfile.is_zipfile(io.BytesIO(ppt.content)))
+        for ppt_mode in ("editable", "visual"):
+            ppt = self.client.post(
+                "/api/convert/pdf-to-ppt",
+                files={"file": ("doc.pdf", self.pdf3, "application/pdf")},
+                data={"mode": ppt_mode},
+            )
+            self.assertEqual(ppt.status_code, 200, ppt.text)
+            self.assertTrue(zipfile.is_zipfile(io.BytesIO(ppt.content)))
 
         # Office, OpenOffice & Convert-to-PDF formats
         format_cases = [
@@ -660,6 +679,77 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             self.assertIn("ACME CONSULTING CORP.", txt)
             self.assertIn("BILL SUMMARY", txt)
             self.assertIn("50,000.00/-", txt)
+
+    def test_10_pdf_to_office_layout_fidelity(self) -> None:
+        from pptx import Presentation as PptxReader
+        from backend.app.services.pdf_to_office import pdf_to_excel, pdf_to_ppt, pdf_to_word
+
+        # Build a realistic PDF with centered heading, right-aligned date, superscript, merged table, footer, and PNG
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text(pymupdf.Point(240, 60), "REPORT", fontsize=18, fontname="hebo")
+        page.insert_text(pymupdf.Point(50, 95), "Client Name", fontsize=11, fontname="helv")
+        page.insert_text(pymupdf.Point(450, 95), "Date: 12.12.2026", fontsize=11, fontname="helv")
+        # Superscript simulation: "O(n" at y=120 size 11 + "3" raised at y=116 size 7
+        page.insert_text(pymupdf.Point(50, 120), "Complexity O(n", fontsize=11, fontname="helv")
+        page.insert_text(pymupdf.Point(125, 116), "3", fontsize=7, fontname="helv")
+        page.insert_text(pymupdf.Point(130, 120), ")", fontsize=11, fontname="helv")
+        # Bordered 2x2 table where bottom row spans both columns
+        xs = [50, 260, 420]
+        ys = [150, 180, 210]
+        for y in ys:
+            page.draw_line(pymupdf.Point(xs[0], y), pymupdf.Point(xs[-1], y))
+        page.draw_line(pymupdf.Point(50, 150), pymupdf.Point(50, 210))
+        page.draw_line(pymupdf.Point(260, 150), pymupdf.Point(260, 180))
+        page.draw_line(pymupdf.Point(420, 150), pymupdf.Point(420, 210))
+        page.insert_text(pymupdf.Point(60, 168), "Metric", fontsize=10, fontname="hebo")
+        page.insert_text(pymupdf.Point(270, 168), "1,250.50", fontsize=10, fontname="helv")
+        page.insert_text(pymupdf.Point(60, 198), "Merged Summary Note", fontsize=10, fontname="helv")
+        page.insert_text(pymupdf.Point(50, 250), "Approved Footer", fontsize=11, fontname="helv")
+        page.insert_image(pymupdf.Rect(50, 280, 250, 350), stream=self.png_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            src_pdf = td_p / "layout_sample.pdf"
+            src_pdf.write_bytes(doc.tobytes())
+            doc.close()
+
+            # 1. Word flow & exact
+            docx_flow = pdf_to_word(src_pdf, td_p / "out_flow.docx", mode="flow")
+            with zipfile.ZipFile(docx_flow) as zf:
+                xml_flow = zf.read("word/document.xml").decode("utf-8")
+                self.assertIn("REPORT", xml_flow)
+                self.assertIn("superscript", xml_flow)
+                self.assertIn('w:gridSpan w:val="2"', xml_flow)
+                self.assertTrue(any(n.startswith("word/media/") for n in zf.namelist()))
+
+            docx_exact = pdf_to_word(src_pdf, td_p / "out_exact.docx", mode="exact")
+            with zipfile.ZipFile(docx_exact) as zf:
+                xml_exact = zf.read("word/document.xml").decode("utf-8")
+                self.assertIn("<wps:wsp>", xml_exact)
+                self.assertIn("<wp:anchor", xml_exact)
+
+            # 2. PowerPoint editable
+            pptx_out = pdf_to_ppt(src_pdf, td_p / "out.pptx", mode="editable")
+            prs = PptxReader(str(pptx_out))
+            self.assertEqual(len(prs.slides), 1)
+            slide_shapes = list(prs.slides[0].shapes)
+            self.assertTrue(any(sh.has_table for sh in slide_shapes))
+            with zipfile.ZipFile(pptx_out) as zf:
+                slide_xml = zf.read("ppt/slides/slide1.xml").decode("utf-8")
+                self.assertIn("{2D5ABB26-0587-4C30-8999-92F81FD0307C}", slide_xml)
+                self.assertIn('baseline="30000"', slide_xml)
+                self.assertIn("Approved Footer", slide_xml)
+
+            # 3. Excel smart mode preserves header, footer, numeric value & merged range
+            xlsx_out = pdf_to_excel(src_pdf, td_p / "out.xlsx", mode="smart")
+            with zipfile.ZipFile(xlsx_out) as zf:
+                sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                shared_xml = zf.read("xl/sharedStrings.xml").decode("utf-8")
+                self.assertIn("Approved Footer", shared_xml)
+                self.assertIn("Merged Summary Note", shared_xml)
+                self.assertIn("<mergeCell ", sheet_xml)
+                self.assertIn(">1250.5<", sheet_xml)
 
 
 if __name__ == "__main__":

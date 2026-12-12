@@ -229,27 +229,51 @@ export const TOOL_COLUMNS = [
           {
             slug: "pdf-to-word",
             name: "PDF to Word",
-            desc: "Convert PDF paragraphs, tables, and images into an editable .docx document.",
+            desc: "Convert PDF pages into editable .docx with preserved typography, tables, images, and layout.",
             workspace: "pipeline",
             endpoint: "/api/convert/pdf-to-word",
             accept: ".pdf",
             color: "#2563eb",
             badgeText: "W",
+            options: [
+              {
+                key: "mode",
+                label: "Layout Reconstruction",
+                type: "select",
+                default: "flow",
+                choices: [
+                  { value: "flow", label: "Smart Flow Layout — Editable Paragraphs, Tabs & Tables" },
+                  { value: "exact", label: "Exact Page Layout — Positioned Text Boxes & Graphics" },
+                ],
+              },
+            ],
           },
           {
             slug: "pdf-to-excel",
             name: "PDF to Excel",
-            desc: "Extract PDF tables into structured multi-sheet Excel (.xlsx) spreadsheets.",
+            desc: "Extract PDF tables (with merged cells), metadata, and column-aligned data into .xlsx sheets.",
             workspace: "pipeline",
             endpoint: "/api/convert/pdf-to-excel",
             accept: ".pdf",
             color: "#16a34a",
             badgeText: "X",
+            options: [
+              {
+                key: "mode",
+                label: "Workbook Mode",
+                type: "select",
+                default: "smart",
+                choices: [
+                  { value: "smart", label: "Full Structured Sheets (Tables + Page Content)" },
+                  { value: "tables_only", label: "Extracted Bordered Tables Only" },
+                ],
+              },
+            ],
           },
           {
             slug: "pdf-to-ppt",
             name: "PDF to PPT",
-            desc: "Convert PDF pages into editable PowerPoint (.pptx) slides or exact visual slides.",
+            desc: "Convert PDF pages into editable PowerPoint (.pptx) slides with tables, graphics, and styled text.",
             workspace: "pipeline",
             endpoint: "/api/convert/pdf-to-ppt",
             accept: ".pdf",
@@ -262,7 +286,7 @@ export const TOOL_COLUMNS = [
                 type: "select",
                 default: "editable",
                 choices: [
-                  { value: "editable", label: "Editable Text Boxes & Images" },
+                  { value: "editable", label: "Editable Slides (Tables, Vector Art & Styled Text)" },
                   { value: "visual", label: "Exact Visual Slide Images" },
                 ],
               },
