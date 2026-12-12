@@ -1,0 +1,666 @@
+"""Comprehensive end-to-end automated tests for all 45 active PDF Suite tools."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pymupdf
+import xlsxwriter
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw, ImageFont
+from pptx import Presentation
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.app.core.storage import init_db, safe_extract_zip  # noqa: E402
+from backend.app.main import app  # noqa: E402
+
+
+def _make_sample_pdf(pages_text: list[str], with_table: bool = False, with_acroform: bool = False) -> bytes:
+    doc = pymupdf.open()
+    for idx, text in enumerate(pages_text):
+        page = doc.new_page(width=595, height=842)
+        page.insert_text(pymupdf.Point(50, 72), text, fontsize=14, fontname="helv")
+        if with_table and idx == 0:
+            # Draw bordered grid table for pdfplumber extraction
+            x_cols = [50, 200, 350]
+            y_rows = [120, 150, 180]
+            for y in y_rows:
+                page.draw_line(pymupdf.Point(x_cols[0], y), pymupdf.Point(x_cols[-1], y))
+            for x in x_cols:
+                page.draw_line(pymupdf.Point(x, y_rows[0]), pymupdf.Point(x, y_rows[-1]))
+            page.insert_text(pymupdf.Point(60, 140), "Item", fontsize=11)
+            page.insert_text(pymupdf.Point(210, 140), "Price", fontsize=11)
+            page.insert_text(pymupdf.Point(60, 170), "Widget", fontsize=11)
+            page.insert_text(pymupdf.Point(210, 170), "$25", fontsize=11)
+        if with_acroform and idx == 0:
+            w1 = pymupdf.Widget()
+            w1.field_name = "full_name"
+            w1.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+            w1.rect = pymupdf.Rect(50, 220, 260, 248)
+            w1.field_value = ""
+            page.add_widget(w1)
+
+            w2 = pymupdf.Widget()
+            w2.field_name = "agree_terms"
+            w2.field_type = pymupdf.PDF_WIDGET_TYPE_CHECKBOX
+            w2.rect = pymupdf.Rect(50, 265, 70, 285)
+            page.add_widget(w2)
+
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def _make_png_bytes(text: str = "SCAN OCR TEST 2026", color=(255, 255, 255)) -> bytes:
+    im = Image.new("RGB", (640, 220), color)
+    draw = ImageDraw.Draw(im)
+    try:
+        font = ImageFont.truetype("arial.ttf", 34)
+    except Exception:
+        font = ImageFont.load_default()
+    draw.text((30, 80), text, fill=(0, 0, 0), font=font)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_scanned_pdf(text: str = "INVOICE NUMBER 90421") -> bytes:
+    png = _make_png_bytes(text)
+    doc = pymupdf.open()
+    page = doc.new_page(width=640, height=220)
+    page.insert_image(pymupdf.Rect(0, 0, 640, 220), stream=png)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def _make_docx_bytes(paragraph_text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:p><w:r><w:t>{paragraph_text}</w:t></w:r></w:p></w:body></w:document>",
+        )
+    return buf.getvalue()
+
+
+def _make_xlsx_bytes() -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        wb = xlsxwriter.Workbook(str(tmp_path))
+        ws = wb.add_worksheet("Sales")
+        ws.write(0, 0, "Product")
+        ws.write(0, 1, "Amount")
+        ws.write(1, 0, "Alpha")
+        ws.write(1, 1, 500)
+        wb.close()
+        return tmp_path.read_bytes()
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _make_pptx_bytes() -> bytes:
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[1])
+    slide.shapes.title.text = "Deck Title"
+    slide.placeholders[1].text = "Slide body text"
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
+def _make_odf_bytes(text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "content.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+            'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+            f"<office:body><office:text><text:p>{text}</text:p></office:text></office:body>"
+            "</office:document-content>",
+        )
+    return buf.getvalue()
+
+
+def _make_epub_bytes(text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+            '<manifest><item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+            '<spine><itemref idref="c1"/></spine></package>',
+        )
+        zf.writestr("OEBPS/chap1.xhtml", f"<html><body><h1>Chapter 1</h1><p>{text}</p></body></html>")
+    return buf.getvalue()
+
+
+def _make_hwpx_bytes(text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "Contents/section0.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"><hp:p xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"><hp:t>{text}</hp:t></hp:p></hs:sec>',
+        )
+    return buf.getvalue()
+
+
+def _make_pages_bytes(embedded_pdf: bytes) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("QuickLook/Preview.pdf", embedded_pdf)
+    return buf.getvalue()
+
+
+class PdfSuiteEndToEndTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        init_db()
+        cls.client = TestClient(app)
+        cls.pdf3 = _make_sample_pdf(
+            ["Page One TOP_SECRET_SSN_123-45-6789 email test@example.com", "Page Two Hello", "Page Three End"],
+            with_table=True,
+            with_acroform=True,
+        )
+        cls.pdf1 = _make_sample_pdf(["Single Page Doc"])
+        cls.png_bytes = _make_png_bytes("PHOTO TEXT")
+
+    def test_01_system_and_spa(self) -> None:
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("FreePDF", r.text)
+
+        h = self.client.get("/api/health")
+        self.assertEqual(h.status_code, 200)
+        self.assertEqual(h.json()["status"], "ok")
+
+        c = self.client.get("/api/capabilities")
+        self.assertEqual(c.status_code, 200)
+        caps = c.json()
+        self.assertEqual(caps["ai_tools_status"], "on_hold")
+        self.assertTrue(caps["browsers"]["headless_pdf"])
+
+    def test_02_preview_inspect_and_search(self) -> None:
+        r = self.client.post("/api/preview/session", files={"file": ("doc.pdf", self.pdf3, "application/pdf")})
+        self.assertEqual(r.status_code, 200, r.text)
+        meta = r.json()
+        self.assertEqual(meta["page_count"], 3)
+        sid = meta["session_id"]
+
+        img_r = self.client.get(f"/api/preview/{sid}/page/1?dpi=72")
+        self.assertEqual(img_r.status_code, 200)
+        self.assertTrue(img_r.content.startswith(b"\x89PNG"))
+
+        ins = self.client.get(f"/api/preview/{sid}/inspect/1").json()
+        self.assertTrue(len(ins["lines"]) >= 1)
+        self.assertEqual(len(ins["widgets"]), 2)
+
+        sr = self.client.get(f"/api/preview/{sid}/search?q=TOP_SECRET").json()
+        self.assertEqual(sr["hits"][0]["page_number"], 1)
+
+    def test_03_organize_tools(self) -> None:
+        # Merge
+        m = self.client.post(
+            "/api/organize/merge",
+            files=[("files", ("a.pdf", self.pdf3, "application/pdf")), ("files", ("b.pdf", self.pdf1, "application/pdf"))],
+        )
+        self.assertEqual(m.status_code, 200)
+        with pymupdf.open(stream=m.content, filetype="pdf") as d:
+            self.assertEqual(len(d), 4)
+
+        # Split
+        sp = self.client.post(
+            "/api/organize/split",
+            files={"file": ("a.pdf", self.pdf3, "application/pdf")},
+            data={"mode": "single_pages"},
+        )
+        self.assertEqual(sp.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(sp.content)) as zf:
+            self.assertEqual(len(zf.namelist()), 3)
+
+        # Rotate
+        rot = self.client.post(
+            "/api/organize/rotate",
+            files={"file": ("a.pdf", self.pdf3, "application/pdf")},
+            data={"angle": "90", "pages_spec": "2"},
+        )
+        self.assertEqual(rot.status_code, 200)
+        with pymupdf.open(stream=rot.content, filetype="pdf") as d:
+            self.assertEqual(d[1].rotation, 90)
+
+        # Delete
+        dl = self.client.post(
+            "/api/organize/delete",
+            files={"file": ("a.pdf", self.pdf3, "application/pdf")},
+            data={"pages_spec": "2"},
+        )
+        self.assertEqual(dl.status_code, 200)
+        with pymupdf.open(stream=dl.content, filetype="pdf") as d:
+            self.assertEqual(len(d), 2)
+
+        # Extract
+        ex = self.client.post(
+            "/api/organize/extract",
+            files={"file": ("a.pdf", self.pdf3, "application/pdf")},
+            data={"pages_spec": "3,1", "separate": "false"},
+        )
+        self.assertEqual(ex.status_code, 200)
+        with pymupdf.open(stream=ex.content, filetype="pdf") as d:
+            self.assertEqual(len(d), 2)
+            self.assertIn("Page Three", d[0].get_text())
+
+        # Organize Plan
+        plan = json.dumps([{"sourceIndex": 0, "pageNumber": 2, "rotation": 180}, {"blank": True, "width": 500, "height": 700}])
+        op = self.client.post(
+            "/api/organize/plan",
+            files=[("files", ("a.pdf", self.pdf3, "application/pdf"))],
+            data={"plan_json": plan},
+        )
+        self.assertEqual(op.status_code, 200)
+        with pymupdf.open(stream=op.content, filetype="pdf") as d:
+            self.assertEqual(len(d), 2)
+            self.assertEqual(d[0].rotation, 180)
+
+    def test_04_compress_ocr_pdfa(self) -> None:
+        scanned = _make_scanned_pdf("INVOICE NUMBER 90421")
+        comp = self.client.post(
+            "/api/compress",
+            files={"file": ("scan.pdf", scanned, "application/pdf")},
+            data={"level": "extreme"},
+        )
+        self.assertEqual(comp.status_code, 200)
+        self.assertTrue(comp.content.startswith(b"%PDF-"))
+
+        ocr = self.client.post(
+            "/api/ocr",
+            files={"file": ("scan.pdf", scanned, "application/pdf")},
+            data={"output_mode": "pdf", "dpi": "200", "skip_existing_text": "false"},
+        )
+        self.assertEqual(ocr.status_code, 200, ocr.text)
+        with pymupdf.open(stream=ocr.content, filetype="pdf") as d:
+            txt = d[0].get_text()
+            self.assertIn("90421", txt)
+
+        pdfa = self.client.post(
+            "/api/convert/pdfa",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={"level": "2b"},
+        )
+        self.assertEqual(pdfa.status_code, 200)
+        with pymupdf.open(stream=pdfa.content, filetype="pdf") as d:
+            self.assertIn("pdfaid:part", d.get_xml_metadata())
+
+    def test_05_images_and_scanner(self) -> None:
+        r_jpg = self.client.post("/api/images/pdf-to-jpg", files={"file": ("a.pdf", self.pdf3, "application/pdf")})
+        self.assertEqual(r_jpg.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(r_jpg.content)) as zf:
+            self.assertEqual(len(zf.namelist()), 3)
+
+        r_png = self.client.post("/api/images/pdf-to-png", files={"file": ("a.pdf", self.pdf1, "application/pdf")})
+        self.assertEqual(r_png.status_code, 200)
+        self.assertTrue(r_png.content.startswith(b"\x89PNG"))
+
+        r_i2p = self.client.post(
+            "/api/images/to-pdf",
+            files=[("files", ("img.png", self.png_bytes, "image/png"))],
+            data={"page_size": "a4"},
+        )
+        self.assertEqual(r_i2p.status_code, 200)
+        self.assertTrue(r_i2p.content.startswith(b"%PDF-"))
+
+        # Scanner: white document rectangle on dark backdrop
+        canvas_img = np.zeros((500, 400, 3), dtype=np.uint8)
+        cv2.rectangle(canvas_img, (40, 40), (360, 460), (245, 245, 245), -1)
+        cv2.putText(canvas_img, "RECEIPT", (90, 140), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (10, 10, 10), 2)
+        ok, enc = cv2.imencode(".jpg", canvas_img)
+        self.assertTrue(ok)
+        r_scan = self.client.post(
+            "/api/images/scan-process",
+            files=[("files", ("cam.jpg", enc.tobytes(), "image/jpeg"))],
+            data={"options_json": json.dumps([{"filter": "bw", "auto_crop": True}])},
+        )
+        self.assertEqual(r_scan.status_code, 200, r_scan.text)
+        self.assertTrue(r_scan.content.startswith(b"%PDF-"))
+
+    def test_06_conversions_suite(self) -> None:
+        # PDF -> Word / Excel / PPT
+        w = self.client.post("/api/convert/pdf-to-word", files={"file": ("doc.pdf", self.pdf3, "application/pdf")})
+        self.assertEqual(w.status_code, 200, w.text)
+        with zipfile.ZipFile(io.BytesIO(w.content)) as zf:
+            doc_xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn("Page One", doc_xml)
+
+        xl = self.client.post("/api/convert/pdf-to-excel", files={"file": ("doc.pdf", self.pdf3, "application/pdf")})
+        self.assertEqual(xl.status_code, 200)
+        self.assertTrue(zipfile.is_zipfile(io.BytesIO(xl.content)))
+
+        ppt = self.client.post("/api/convert/pdf-to-ppt", files={"file": ("doc.pdf", self.pdf3, "application/pdf")})
+        self.assertEqual(ppt.status_code, 200)
+        self.assertTrue(zipfile.is_zipfile(io.BytesIO(ppt.content)))
+
+        # Office, OpenOffice & Convert-to-PDF formats
+        format_cases = [
+            ("/api/convert/office-to-pdf", "sample.docx", _make_docx_bytes("Hello DOCX PDF"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("/api/convert/office-to-pdf", "sheet.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ("/api/convert/office-to-pdf", "deck.pptx", _make_pptx_bytes(), "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+            ("/api/convert/office-to-pdf", "doc.odt", _make_odf_bytes("ODT Content"), "application/vnd.oasis.opendocument.text"),
+            ("/api/convert/office-to-pdf", "calc.ods", _make_odf_bytes("ODS Content"), "application/vnd.oasis.opendocument.spreadsheet"),
+            ("/api/convert/office-to-pdf", "pres.odp", _make_odf_bytes("ODP Content"), "application/vnd.oasis.opendocument.presentation"),
+            ("/api/convert/txt-to-pdf", "note.txt", b"Plain text line 1\nLine 2", "text/plain"),
+            ("/api/convert/rtf-to-pdf", "doc.rtf", rb"{\rtf1\ansi Hello RTF World\par Second Line}", "application/rtf"),
+            ("/api/convert/html-to-pdf", "page.html", b"<html><body><h1>HTML Render</h1></body></html>", "text/html"),
+            ("/api/convert/csv-to-pdf", "data.csv", b"Name,Score\nAlice,95\nBob,88", "text/csv"),
+            ("/api/convert/epub-to-pdf", "book.epub", _make_epub_bytes("EPUB Chapter Text"), "application/epub+zip"),
+            ("/api/convert/hwp-to-pdf", "hangul.hwpx", _make_hwpx_bytes("HWPX Korean Doc"), "application/octet-stream"),
+            ("/api/convert/pages-to-pdf", "apple.pages", _make_pages_bytes(self.pdf1), "application/octet-stream"),
+        ]
+        for endpoint, fname, payload, mime in format_cases:
+            with self.subTest(endpoint=endpoint, fname=fname):
+                resp = self.client.post(endpoint, files={"file": (fname, payload, mime)})
+                self.assertEqual(resp.status_code, 200, f"{fname}: {resp.text}")
+                self.assertTrue(resp.content.startswith(b"%PDF-"))
+
+        # ZIP -> PDF + Zip-Slip protection check
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("01.txt", "Inside zip txt")
+            zf.writestr("02.pdf", self.pdf1)
+        zresp = self.client.post("/api/convert/zip-to-pdf", files={"file": ("bundle.zip", zbuf.getvalue(), "application/zip")})
+        self.assertEqual(zresp.status_code, 200, zresp.text)
+        with pymupdf.open(stream=zresp.content, filetype="pdf") as d:
+            self.assertEqual(len(d), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            evil_zip = Path(td) / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("../../outside.txt", "blocked")
+            with self.assertRaises(ValueError):
+                safe_extract_zip(evil_zip, Path(td) / "out")
+
+        # Hub endpoint
+        hub = self.client.post(
+            "/api/convert/auto",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={"target_format": "png"},
+        )
+        self.assertEqual(hub.status_code, 200)
+        self.assertTrue(hub.content.startswith(b"\x89PNG"))
+
+    def test_07_edit_redact_crop_watermark_forms(self) -> None:
+        # True Redaction: keyword + regex + box
+        red = self.client.post(
+            "/api/edit/redact",
+            files={"file": ("doc.pdf", self.pdf3, "application/pdf")},
+            data={
+                "boxes_json": json.dumps([{"page_number": 2, "bbox_norm": [0.05, 0.05, 0.5, 0.2]}]),
+                "keywords_json": json.dumps(["TOP_SECRET_SSN_123-45-6789"]),
+                "regex_json": json.dumps([r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"]),
+                "scrub_metadata": "true",
+            },
+        )
+        self.assertEqual(red.status_code, 200, red.text)
+        with pymupdf.open(stream=red.content, filetype="pdf") as d:
+            p1_txt = d[0].get_text()
+            self.assertNotIn("TOP_SECRET", p1_txt)
+            self.assertNotIn("test@example.com", p1_txt)
+
+        # Page Numbers
+        num = self.client.post(
+            "/api/edit/number-pages",
+            files={"file": ("doc.pdf", self.pdf3, "application/pdf")},
+            data={"pattern": "Pg {n}/{total}", "position": "bottom-right"},
+        )
+        self.assertEqual(num.status_code, 200)
+        with pymupdf.open(stream=num.content, filetype="pdf") as d:
+            self.assertIn("Pg 2/3", d[1].get_text())
+
+        # Crop
+        crop = self.client.post(
+            "/api/edit/crop",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={"crop_norm_json": json.dumps([0.1, 0.1, 0.9, 0.9]), "apply_to": "all"},
+        )
+        self.assertEqual(crop.status_code, 200)
+        with pymupdf.open(stream=crop.content, filetype="pdf") as d:
+            self.assertLess(d[0].cropbox.width, 500)
+
+        # Watermark
+        wm = self.client.post(
+            "/api/edit/watermark",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={"text": "CONFIDENTIAL", "opacity": "0.3", "tile": "true"},
+        )
+        self.assertEqual(wm.status_code, 200)
+        self.assertTrue(wm.content.startswith(b"%PDF-"))
+
+        # Edit + Annotate
+        ed = self.client.post(
+            "/api/edit/apply",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={"operations_json": json.dumps([{"page_number": 1, "type": "text", "bbox_norm": [0.1, 0.4, 0.6, 0.5], "text": "Inserted Stamp"}])},
+        )
+        self.assertEqual(ed.status_code, 200)
+        with pymupdf.open(stream=ed.content, filetype="pdf") as d:
+            self.assertIn("Inserted Stamp", d[0].get_text())
+
+        an = self.client.post(
+            "/api/edit/annotate",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={"annotations_json": json.dumps([{"page_number": 1, "type": "highlight", "bbox_norm": [0.05, 0.05, 0.5, 0.15]}])},
+        )
+        self.assertEqual(an.status_code, 200)
+        with pymupdf.open(stream=an.content, filetype="pdf") as d:
+            self.assertGreaterEqual(len(list(d[0].annots())), 1)
+
+        # Forms Fill + Flatten
+        fm = self.client.post(
+            "/api/edit/forms/fill",
+            files={"file": ("form.pdf", self.pdf3, "application/pdf")},
+            data={
+                "field_values_json": json.dumps({"full_name": "Jane Doe", "agree_terms": True}),
+                "flatten": "true",
+            },
+        )
+        self.assertEqual(fm.status_code, 200)
+        with pymupdf.open(stream=fm.content, filetype="pdf") as d:
+            self.assertEqual(len(list(d[0].widgets())), 0)
+
+    def test_08_security_sign_and_share(self) -> None:
+        # Protect + Unlock round-trip
+        prot = self.client.post(
+            "/api/security/protect",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={"user_password": "secret123", "allow_print": "true"},
+        )
+        self.assertEqual(prot.status_code, 200)
+        with pymupdf.open(stream=prot.content, filetype="pdf") as d:
+            self.assertTrue(d.needs_pass)
+
+        bad_unlock = self.client.post(
+            "/api/security/unlock",
+            files={"file": ("locked.pdf", prot.content, "application/pdf")},
+            data={"password": "wrong"},
+        )
+        self.assertEqual(bad_unlock.status_code, 400)
+
+        ok_unlock = self.client.post(
+            "/api/security/unlock",
+            files={"file": ("locked.pdf", prot.content, "application/pdf")},
+            data={"password": "secret123"},
+        )
+        self.assertEqual(ok_unlock.status_code, 200)
+        with pymupdf.open(stream=ok_unlock.content, filetype="pdf") as d:
+            self.assertFalse(d.needs_pass)
+
+        # Flatten
+        fl = self.client.post("/api/security/flatten", files={"file": ("form.pdf", self.pdf3, "application/pdf")})
+        self.assertEqual(fl.status_code, 200)
+        with pymupdf.open(stream=fl.content, filetype="pdf") as d:
+            self.assertEqual(len(list(d[0].widgets())), 0)
+
+        # Sign PDF (visual + PKCS#7 digital signature)
+        sig_b64 = "data:image/png;base64," + base64.b64encode(self.png_bytes).decode("ascii")
+        sg = self.client.post(
+            "/api/sign/apply",
+            files={"file": ("doc.pdf", self.pdf1, "application/pdf")},
+            data={
+                "placements_json": json.dumps([{"page_number": 1, "bbox_norm": [0.1, 0.7, 0.4, 0.85], "data_url": sig_b64}]),
+                "add_crypto_signature": "true",
+                "signer_name": "Alex Signer",
+            },
+        )
+        self.assertEqual(sg.status_code, 200, sg.text)
+        self.assertIn(b"/SubFilter /adbe.pkcs7.detached", sg.content)
+        with pymupdf.open(stream=sg.content, filetype="pdf") as d:
+            self.assertGreaterEqual(len(d), 1)
+
+        # Self-Hosted Request Signatures workflow
+        rq = self.client.post(
+            "/api/sign/requests",
+            files={"file": ("contract.pdf", self.pdf1, "application/pdf")},
+            data={
+                "title": "NDA",
+                "signers_json": json.dumps([{"name": "Alice", "email": "", "page_number": 1, "x_norm": 0.1, "y_norm": 0.7, "w_norm": 0.25, "h_norm": 0.1}]),
+            },
+        )
+        self.assertEqual(rq.status_code, 200, rq.text)
+        req_data = rq.json()
+        stoken = req_data["signers"][0]["signer_token"]
+        sub = self.client.post(f"/api/sign/signer/{stoken}/submit", data={"signature_data_url": sig_b64})
+        self.assertEqual(sub.status_code, 200, sub.text)
+        self.assertEqual(sub.json()["status"], "completed")
+
+        dl_req = self.client.get(f"/api/sign/requests/{req_data['request_id']}/download")
+        self.assertEqual(dl_req.status_code, 200)
+        with pymupdf.open(stream=dl_req.content, filetype="pdf") as d:
+            self.assertEqual(len(d), 2)  # Original + Audit Certificate page
+            self.assertIn("Signature Audit Certificate", d[1].get_text())
+
+        # Share PDF with PIN + max download cap
+        sh = self.client.post(
+            "/api/share/create",
+            files={"file": ("shared.pdf", self.pdf1, "application/pdf")},
+            data={"expires_minutes": "15", "pin": "4321", "max_downloads": "1"},
+        )
+        self.assertEqual(sh.status_code, 200)
+        token = sh.json()["token"]
+        bad_dl = self.client.post(f"/api/share/{token}/download", data={"pin": "0000"})
+        self.assertEqual(bad_dl.status_code, 400)
+        ok_dl = self.client.post(f"/api/share/{token}/download", data={"pin": "4321"})
+        self.assertEqual(ok_dl.status_code, 200)
+        self.assertTrue(ok_dl.content.startswith(b"%PDF-"))
+        cap_dl = self.client.post(f"/api/share/{token}/download", data={"pin": "4321"})
+        self.assertEqual(cap_dl.status_code, 403)
+
+    def test_09_invoice_docx_fidelity(self) -> None:
+        from backend.app.services.doc_convert import _docx_to_html
+
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body>'
+            '<w:p><w:r><w:rPr><w:b/><w:sz w:val="22"/></w:rPr><w:t>ACME CONSULTING CORP.</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="80" w:after="80"/></w:pPr>'
+            '<w:r><w:rPr><w:b/><w:u w:val="single"/><w:sz w:val="28"/></w:rPr><w:t>INVOICE</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr>'
+            '<w:r><w:t>NORTHWIND TRADERS LTD.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>Date: 05.12.2026</w:t></w:r></w:p>'
+            '<w:tbl><w:tblGrid><w:gridCol w:w="900"/><w:gridCol w:w="4500"/><w:gridCol w:w="1800"/><w:gridCol w:w="2100"/></w:tblGrid>'
+            '<w:tr><w:tc><w:p><w:r><w:t>Sl No</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>PARTICULAR</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>RATE/DAY</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>AMOUNT</w:t></w:r></w:p></w:tc></w:tr>'
+            '<w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>RAW MATERIAL FEEDING</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>1666.66</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>50,000/-</w:t></w:r></w:p></w:tc></w:tr>'
+            '<w:tr><w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>TOTAL</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>50,000.00/-</w:t></w:r></w:p></w:tc></w:tr>'
+            '<w:tr><w:tc><w:tcPr><w:gridSpan w:val="4"/></w:tcPr><w:p><w:r><w:t>In Words: Fifty Thousand only/-</w:t></w:r></w:p></w:tc></w:tr>'
+            '<w:tr><w:tc><w:tcPr><w:gridSpan w:val="4"/></w:tcPr><w:p><w:r><w:t>Bank Details: SAMPLE IFSC- TEST0001234</w:t></w:r></w:p></w:tc></w:tr>'
+            '</w:tbl>'
+            '<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>BILL SUMMARY</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>Total payable amount : 50,000/-</w:t></w:r></w:p>'
+            '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>'
+            '</w:body></w:document>'
+        )
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr("word/document.xml", doc_xml)
+
+        invoice_bytes = buf.getvalue()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "invoice.docx"
+            p.write_bytes(invoice_bytes)
+            html_out = _docx_to_html(p)
+            self.assertIn('colspan="2"', html_out)
+            self.assertIn('colspan="4"', html_out)
+            self.assertIn("<colgroup>", html_out)
+            self.assertIn("text-align:center", html_out)
+            self.assertIn("justify-content:space-between", html_out)
+
+        resp = self.client.post(
+            "/api/convert/office-to-pdf",
+            files={"file": ("invoice.docx", invoice_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        with pymupdf.open(stream=resp.content, filetype="pdf") as d:
+            self.assertEqual(len(d), 1)
+            txt = d[0].get_text()
+            self.assertIn("ACME CONSULTING CORP.", txt)
+            self.assertIn("BILL SUMMARY", txt)
+            self.assertIn("50,000.00/-", txt)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

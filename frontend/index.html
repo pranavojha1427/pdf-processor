@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FreePDF Studio — Local All-in-One PDF Suite</title>
+  <link rel="stylesheet" href="/css/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#/" class="brand">
+        <span class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <path d="M8 13h8M8 17h5"/>
+          </svg>
+        </span>
+        <span class="brand-text">FreePDF <strong>Studio</strong></span>
+        <span class="badge badge-free">100% Local &amp; Free</span>
+      </a>
+
+      <nav class="topbar-actions">
+        <a href="#/" class="nav-link" id="nav-all-tools">All Tools</a>
+        <button type="button" class="cap-pill" id="btn-capabilities" title="View detected local engines">
+          <span class="dot dot-ok"></span>
+          <span id="cap-pill-label">Checking engines...</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="app-root" class="main-container">
+    <div class="loading-shell">Loading FreePDF Studio...</div>
+  </main>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Engine Status</h3>
+        <button type="button" class="icon-btn" id="modal-close" aria-label="Close">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>
