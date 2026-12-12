@@ -22,7 +22,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 import lxml.etree as ET
-import pandas as pd
 import pymupdf
 from bs4 import BeautifulSoup
 from pptx import Presentation
@@ -67,12 +66,20 @@ def html_source_to_pdf(
     is_url: bool = False,
     landscape: bool = False,
 ) -> Path:
-    """Render an HTML file or URL to PDF via installed Chrome/Edge headless."""
+    """Render an HTML file or URL to PDF via installed Chrome/Edge headless (with ReportLab text fallback for files)."""
     chrome = detect_chrome()
     if not chrome:
-        raise RuntimeError(
-            "No headless Chromium browser (Chrome/Edge) found on PATH or standard install directories."
-        )
+        if is_url:
+            raise RuntimeError(
+                "No headless Chromium browser (Chrome/Edge) found on PATH or standard install directories."
+            )
+        src_path = Path(source_html_or_url).resolve()
+        raw_html = src_path.read_text(encoding="utf-8", errors="replace")
+        soup = BeautifulSoup(raw_html, "lxml")
+        for tag in soup(["script", "style"]):
+            tag.decompose()
+        plain = soup.get_text("\n")
+        return txt_to_pdf(src_path, out_pdf_path, raw_text=plain)
 
     if is_url:
         _assert_safe_public_url(str(source_html_or_url))
@@ -870,15 +877,10 @@ def rtf_to_pdf(src_path: Path, out_path: Path) -> Path:
 
 def csv_to_pdf(src_path: Path, out_path: Path) -> Path:
     """Convert CSV into an auto-formatted multi-page HTML table PDF."""
-    try:
-        df = pd.read_csv(src_path)
-        headers = [str(c) for c in df.columns]
-        rows = df.fillna("").astype(str).values.tolist()
-    except Exception:
-        with open(src_path, "r", encoding="utf-8", errors="replace", newline="") as f:
-            all_rows = list(csv.reader(f))
-        headers = all_rows[0] if all_rows else []
-        rows = all_rows[1:] if len(all_rows) > 1 else []
+    with open(src_path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+        all_rows = list(csv.reader(f))
+    headers = all_rows[0] if all_rows else []
+    rows = all_rows[1:] if len(all_rows) > 1 else []
 
     thead = "<thead><tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in headers) + "</tr></thead>"
     tbody_rows = [

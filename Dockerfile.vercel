@@ -26,11 +26,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt ./backend/requirements.txt
-# Use headless OpenCV wheel inside slim container for faster builds and zero X11 dependencies
-RUN sed 's/^opencv-python/opencv-python-headless/' backend/requirements.txt > /tmp/req-docker.txt \
-    && pip install --upgrade pip \
-    && pip install -r /tmp/req-docker.txt \
-    && rm -f /tmp/req-docker.txt
+RUN pip install --upgrade pip \
+    && pip install -r backend/requirements.txt
 
 COPY backend ./backend
 COPY frontend ./frontend
