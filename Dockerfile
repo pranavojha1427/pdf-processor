@@ -26,7 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --upgrade pip \
-    && pip install -r backend/requirements.txt
+    && pip install -r backend/requirements.txt opencv-python-headless numpy
 
 COPY backend ./backend
 COPY frontend ./frontend

@@ -6,5 +6,6 @@ data/
 **/*.pyc
 scripts/
 start.ps1
+backend/tests/
 *.log
 *.db

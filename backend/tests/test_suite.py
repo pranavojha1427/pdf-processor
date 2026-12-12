@@ -359,6 +359,19 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
         self.assertEqual(r_scan.status_code, 200, r_scan.text)
         self.assertTrue(r_scan.content.startswith(b"%PDF-"))
 
+        # Verify pure-Pillow fallback (used on slim serverless builds without OpenCV)
+        from backend.app.services.images import _scan_process_single_pil
+        from backend.app.services.security_sign import _clean_signature_transparency_pil
+
+        with tempfile.TemporaryDirectory() as td:
+            src_jpg = Path(td) / "cam.jpg"
+            out_jpg = Path(td) / "pil_out.jpg"
+            src_jpg.write_bytes(enc.tobytes())
+            _scan_process_single_pil(src_jpg, out_jpg, [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], "enhance")
+            self.assertTrue(out_jpg.exists() and out_jpg.stat().st_size > 100)
+        cleaned_sig = _clean_signature_transparency_pil(self.png_bytes)
+        self.assertTrue(cleaned_sig.startswith(b"\x89PNG"))
+
     def test_06_conversions_suite(self) -> None:
         # PDF -> Word (flow and exact) / Excel (smart and tables_only) / PPT (editable and visual)
         for w_mode in ("flow", "exact"):

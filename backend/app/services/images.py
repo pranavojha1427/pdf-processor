@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import math
 import zipfile
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
 import pymupdf
-from PIL import Image, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+try:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    _HAS_CV2 = True
+except ImportError:
+    cv2 = None
+    np = None
+    _HAS_CV2 = False
 
 from .organize import parse_page_ranges
 
@@ -128,7 +137,82 @@ def images_to_pdf(
     return out_path
 
 
-def _order_quad_points(pts: np.ndarray) -> np.ndarray:
+def _solve_8x8(matrix: list[list[float]], rhs: list[float]) -> list[float]:
+    """Solve an 8x8 linear system with partial pivoting using pure Python stdlib."""
+    n = len(rhs)
+    aug = [row[:] + [rhs[i]] for i, row in enumerate(matrix)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[piv] = aug[piv], aug[col]
+        denom = aug[col][col] or 1e-12
+        for r in range(col + 1, n):
+            factor = aug[r][col] / denom
+            for c in range(col, n + 1):
+                aug[r][c] -= factor * aug[col][c]
+    sol = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        s = aug[i][n] - sum(aug[i][j] * sol[j] for j in range(i + 1, n))
+        sol[i] = s / (aug[i][i] or 1e-12)
+    return sol
+
+
+def _order_quad_list(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    tl = min(pts, key=lambda p: p[0] + p[1])
+    br = max(pts, key=lambda p: p[0] + p[1])
+    tr = min(pts, key=lambda p: p[1] - p[0])
+    bl = max(pts, key=lambda p: p[1] - p[0])
+    return [tl, tr, br, bl]
+
+
+def _perspective_coeffs_pil(
+    src_quad: list[tuple[float, float]],
+    dst_quad: list[tuple[float, float]],
+) -> tuple[float, ...]:
+    """Compute 8 coefficients mapping dst (output) coordinates to src (input) coordinates."""
+    mat: list[list[float]] = []
+    rhs: list[float] = []
+    for (sx, sy), (dx, dy) in zip(src_quad, dst_quad):
+        mat.append([dx, dy, 1.0, 0.0, 0.0, 0.0, -sx * dx, -sx * dy])
+        rhs.append(sx)
+        mat.append([0.0, 0.0, 0.0, dx, dy, 1.0, -sy * dx, -sy * dy])
+        rhs.append(sy)
+    return tuple(_solve_8x8(mat, rhs))
+
+
+def _scan_process_single_pil(
+    src_path: Path,
+    out_img: Path,
+    quad_norm: list[list[float]] | None,
+    filter_mode: str,
+) -> None:
+    """Pure-Pillow perspective deskew and document enhancement fallback when OpenCV is absent."""
+    with Image.open(src_path) as raw:
+        im = ImageOps.exif_transpose(raw).convert("RGB")
+        w, h = im.size
+        if quad_norm and len(quad_norm) == 4:
+            pts = _order_quad_list([(float(p[0]) * w, float(p[1]) * h) for p in quad_norm])
+            tl, tr, br, bl = pts
+            max_w = max(int(math.hypot(br[0] - bl[0], br[1] - bl[1])), int(math.hypot(tr[0] - tl[0], tr[1] - tl[1])), 100)
+            max_h = max(int(math.hypot(tr[0] - br[0], tr[1] - br[1])), int(math.hypot(tl[0] - bl[0], tl[1] - bl[1])), 100)
+            dst = [(0.0, 0.0), (float(max_w - 1), 0.0), (float(max_w - 1), float(max_h - 1)), (0.0, float(max_h - 1))]
+            coeffs = _perspective_coeffs_pil(pts, dst)
+            im = im.transform((max_w, max_h), Image.Transform.PERSPECTIVE, coeffs, Image.Resampling.BICUBIC)
+
+        mode = filter_mode.lower()
+        if mode == "grayscale":
+            im = ImageOps.grayscale(im).convert("RGB")
+        elif mode == "bw":
+            gray = ImageOps.autocontrast(ImageOps.grayscale(im), cutoff=2)
+            im = gray.point(lambda p: 255 if p > 145 else 0).convert("RGB")
+        elif mode == "enhance":
+            im = ImageOps.autocontrast(im, cutoff=1)
+            im = ImageEnhance.Contrast(im).enhance(1.35)
+            im = im.filter(ImageFilter.SHARPEN)
+
+        im.save(out_img, format="JPEG", quality=92)
+
+
+def _order_quad_points(pts: Any) -> Any:
     rect = np.zeros((4, 2), dtype="float32")
     s = pts.sum(axis=1)
     rect[0] = pts[np.argmin(s)]  # top-left
@@ -139,7 +223,7 @@ def _order_quad_points(pts: np.ndarray) -> np.ndarray:
     return rect
 
 
-def _auto_detect_document_quad(img: np.ndarray) -> np.ndarray | None:
+def _auto_detect_document_quad(img: Any) -> Any | None:
     h, w = img.shape[:2]
     ratio = 800.0 / max(h, w, 1)
     resized = cv2.resize(img, (max(1, int(w * ratio)), max(1, int(h * ratio)))) if ratio < 1.0 else img.copy()
@@ -162,7 +246,7 @@ def _auto_detect_document_quad(img: np.ndarray) -> np.ndarray | None:
     return None
 
 
-def _apply_scan_filter(img: np.ndarray, filter_mode: str) -> np.ndarray:
+def _apply_scan_filter(img: Any, filter_mode: str) -> Any:
     mode = filter_mode.lower()
     if mode == "grayscale":
         return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -178,7 +262,6 @@ def _apply_scan_filter(img: np.ndarray, filter_mode: str) -> np.ndarray:
         l2 = clahe.apply(l)
         merged = cv2.merge((l2, a, b))
         boosted = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
-        # Gentle sharpen
         kernel = np.array([[0, -0.4, 0], [-0.4, 2.6, -0.4], [0, -0.4, 0]])
         return cv2.filter2D(boosted, -1, kernel)
     return img
@@ -202,13 +285,19 @@ def scan_process_images(
 
     for idx, item in enumerate(items):
         src_path: Path = item["path"]
+        out_img = temp_dir / f"scan_{idx + 1}.jpg"
+        if not _HAS_CV2:
+            _scan_process_single_pil(src_path, out_img, item.get("quad_norm"), item.get("filter", "enhance"))
+            processed_paths.append(out_img)
+            continue
+
         img = cv2.imread(str(src_path))
         if img is None:
             raise ValueError(f"Could not decode scanned image '{src_path.name}'.")
 
         h, w = img.shape[:2]
         quad_norm = item.get("quad_norm")
-        pts: np.ndarray | None = None
+        pts = None
         if quad_norm and len(quad_norm) == 4:
             pts = _order_quad_points(np.array([[p[0] * w, p[1] * h] for p in quad_norm], dtype="float32"))
         elif item.get("auto_crop", True):
@@ -223,7 +312,6 @@ def scan_process_images(
             img = cv2.warpPerspective(img, matrix, (max_w, max_h))
 
         filtered = _apply_scan_filter(img, item.get("filter", "enhance"))
-        out_img = temp_dir / f"scan_{idx + 1}.jpg"
         cv2.imwrite(str(out_img), filtered, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         processed_paths.append(out_img)
 

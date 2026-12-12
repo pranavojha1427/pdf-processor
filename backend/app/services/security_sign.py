@@ -13,8 +13,6 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
 import pymupdf
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -22,6 +20,16 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs7, pkcs12
 from cryptography.x509.oid import NameOID
 from PIL import Image
+
+try:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    _HAS_CV2 = True
+except ImportError:
+    cv2 = None
+    np = None
+    _HAS_CV2 = False
 
 from ..core.config import SIGN_REQUESTS_DIR, SMTP_FROM, SMTP_HOST, SMTP_PASS, SMTP_PORT, SMTP_USER
 from ..core.storage import get_db
@@ -85,8 +93,28 @@ def flatten_pdf(
     return out_path
 
 
+def _clean_signature_transparency_pil(raw_bytes: bytes) -> bytes:
+    """Pure-Pillow fallback converting near-white signature backgrounds into alpha transparency."""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as src:
+            rgba = src.convert("RGBA")
+            alpha_orig = rgba.split()[3]
+            if alpha_orig.getextrema()[0] < 250:
+                return raw_bytes
+            gray = rgba.convert("L")
+            mask = gray.point(lambda p: 0 if p > 235 else 255)
+            rgba.putalpha(mask)
+            out = io.BytesIO()
+            rgba.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:
+        return raw_bytes
+
+
 def _clean_signature_transparency(raw_bytes: bytes) -> bytes:
     """Convert near-white background of a signature image into clean alpha transparency."""
+    if not _HAS_CV2:
+        return _clean_signature_transparency_pil(raw_bytes)
     arr = np.frombuffer(raw_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
     if img is None:
