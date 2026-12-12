@@ -1,0 +1,10 @@
+.gcloudignore
+.git
+.gitignore
+.venv
+backend/.venv
+data/
+**/__pycache__/
+**/*.pyc
+scripts/
+start.ps1

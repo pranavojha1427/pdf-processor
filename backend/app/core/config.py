@@ -8,7 +8,8 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parents[3]  # .../pdf processor
 BACKEND_DIR = BASE_DIR / "backend"
 FRONTEND_DIR = BASE_DIR / "frontend"
-DATA_DIR = BASE_DIR / "data"
+_default_data_dir = Path("/tmp/freepdf-data") if (os.getenv("VERCEL") or os.getenv("VERCEL_ENV")) else (BASE_DIR / "data")
+DATA_DIR = Path(os.getenv("PDF_SUITE_DATA_DIR", str(_default_data_dir)))
 JOBS_DIR = DATA_DIR / "jobs"
 SHARES_DIR = DATA_DIR / "shares"
 SIGN_REQUESTS_DIR = DATA_DIR / "sign_requests"
