@@ -1,22 +1,31 @@
 import {
+  CLOUD_DIRECT_LIMIT,
   consumeStagedFile,
   createPreviewSession,
   escapeHtml,
+  formatBytes,
+  getMaxUploadBytes,
+  isCloudRuntime,
   postFormForDownload,
   renderResultBox,
+  resolvePreviewPageUrl,
   showToast,
 } from "../api.js";
 import { renderToolIcon } from "../icons.js";
 
-export function renderOrganizeWorkspace(root, tool, _caps, navigate) {
+export function renderOrganizeWorkspace(root, tool, capabilities, navigate) {
   const mode = tool.mode || "organize";
   const allowMulti = mode === "merge" || mode === "organize";
+  const isCloud = isCloudRuntime(capabilities);
+  const maxBytes = getMaxUploadBytes(capabilities);
+  const maxMbLabel = Math.round(maxBytes / (1024 * 1024));
 
   const state = {
-    sources: [], // { file, sessionId, name }
-    cards: [], // { id, sourceIndex, pageNumber, rotation, selected, blank, thumbUrl }
+    sources: [], // { file, sessionId, name, isLocal }
+    cards: [], // { id, sourceIndex, sessionId, pageNumber, rotation, selected, blank, thumbUrl, isLocal }
     dragCardId: null,
   };
+  let thumbObserver = null;
 
   root.innerHTML = `
     <div class="ws-header">
@@ -53,7 +62,7 @@ export function renderOrganizeWorkspace(root, tool, _caps, navigate) {
 
         <div id="org-dropzone" class="dropzone">
           <div class="dropzone-title">Drop PDF file${allowMulti ? "s" : ""} here to inspect pages</div>
-          <div class="dropzone-hint">Drag thumbnails to reorder, rotate individual pages, or click to select</div>
+          <div class="dropzone-hint">Drag thumbnails to reorder, rotate individual pages, or click to select &middot; Up to ${maxMbLabel} MB</div>
         </div>
 
         <div id="org-thumb-grid" class="thumb-grid" style="margin-top:14px;"></div>
@@ -132,27 +141,44 @@ export function renderOrganizeWorkspace(root, tool, _caps, navigate) {
     }
   }
 
+  async function releaseLocalSources() {
+    const locals = state.sources.filter((s) => s.isLocal);
+    if (!locals.length) return;
+    const { releaseLocalPdfSession } = await import("../local_pdf.js");
+    locals.forEach((s) => releaseLocalPdfSession(s.sessionId));
+  }
+
   async function loadPdfFiles(fileList) {
     const incoming = Array.from(fileList || []).filter((f) => f.name.toLowerCase().endsWith(".pdf"));
     if (!incoming.length) return;
+    const incomingBytes = incoming.reduce((acc, f) => acc + (f.size || 0), 0);
+    const existingBytes = allowMulti ? state.sources.reduce((acc, s) => acc + (s.file?.size || 0), 0) : 0;
+    if (existingBytes + incomingBytes > maxBytes) {
+      showToast(`Total size (${formatBytes(existingBytes + incomingBytes)}) exceeds ${maxMbLabel} MB limit.`, "error");
+      return;
+    }
     if (!allowMulti) {
+      await releaseLocalSources();
       state.sources = [];
       state.cards = [];
     }
     for (const f of incoming) {
+      countLabel.textContent = `Loading ${f.name}...`;
       try {
         const meta = await createPreviewSession(f);
         const sourceIndex = state.sources.length;
-        state.sources.push({ file: f, sessionId: meta.session_id, name: f.name });
+        state.sources.push({ file: f, sessionId: meta.session_id, name: f.name, isLocal: Boolean(meta.isLocal) });
         for (const p of meta.pages) {
           state.cards.push({
             id: `${sourceIndex}_${p.page_number}_${Math.random().toString(36).slice(2, 7)}`,
             sourceIndex,
+            sessionId: meta.session_id,
             pageNumber: p.page_number,
             rotation: 0,
             selected: false,
             blank: false,
-            thumbUrl: `/api/preview/${meta.session_id}/page/${p.page_number}?dpi=72`,
+            isLocal: Boolean(meta.isLocal),
+            thumbUrl: meta.isLocal ? null : `/api/preview/${meta.session_id}/page/${p.page_number}?dpi=72`,
           });
         }
       } catch (err) {
@@ -162,24 +188,71 @@ export function renderOrganizeWorkspace(root, tool, _caps, navigate) {
     renderGrid();
   }
 
+  function bindLazyThumbs() {
+    if (thumbObserver) {
+      thumbObserver.disconnect();
+      thumbObserver = null;
+    }
+    const lazyEls = grid.querySelectorAll("[data-lazy-cid]");
+    if (!lazyEls.length) return;
+
+    const loadEl = async (el) => {
+      const cid = el.dataset.lazyCid;
+      const card = state.cards.find((c) => c.id === cid);
+      if (!card || card.thumbUrl) return;
+      try {
+        const url = await resolvePreviewPageUrl(card.sessionId, card.pageNumber, 72);
+        card.thumbUrl = url;
+        if (el.isConnected) {
+          el.innerHTML = `<img src="${url}" alt="Page ${card.pageNumber}" style="transform:rotate(${card.rotation}deg);" />`;
+        }
+      } catch {
+        if (el.isConnected) {
+          el.innerHTML = `<span style="font-size:11px;color:var(--text-muted);">P${card.pageNumber}</span>`;
+        }
+      }
+    };
+
+    if (!("IntersectionObserver" in window)) {
+      lazyEls.forEach((el) => loadEl(el));
+      return;
+    }
+
+    thumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            thumbObserver?.unobserve(entry.target);
+            loadEl(entry.target);
+          }
+        }
+      },
+      { rootMargin: "220px" }
+    );
+    lazyEls.forEach((el) => thumbObserver.observe(el));
+  }
+
   function renderGrid() {
     dropzone.style.display = state.cards.length ? "none" : "block";
     applyBtn.disabled = state.cards.length === 0;
-    countLabel.textContent = `${state.cards.length} page(s) in workspace`;
+    const totalMb = state.sources.reduce((acc, s) => acc + (s.file?.size || 0), 0);
+    countLabel.textContent = `${state.cards.length} page(s)${totalMb ? ` · ${formatBytes(totalMb)}` : ""}`;
 
     grid.innerHTML = state.cards
       .map((card, idx) => {
         const label = card.blank ? `Blank` : `P${card.pageNumber}`;
         const srcBadge = state.sources.length > 1 && !card.blank ? ` (F${card.sourceIndex + 1})` : "";
+        let mediaHtml;
+        if (card.blank) {
+          mediaHtml = `<div class="thumb-img-wrap"><span style="font-size:12px;color:var(--text-muted);">Blank Page</span></div>`;
+        } else if (card.thumbUrl) {
+          mediaHtml = `<div class="thumb-img-wrap"><img src="${card.thumbUrl}" alt="Page ${card.pageNumber}" style="transform:rotate(${card.rotation}deg);" /></div>`;
+        } else {
+          mediaHtml = `<div class="thumb-img-wrap" data-lazy-cid="${card.id}"><span style="font-size:11px;color:var(--text-muted);">P${card.pageNumber}</span></div>`;
+        }
         return `
           <div class="thumb-card ${card.selected ? "selected" : ""}" draggable="true" data-card-id="${card.id}">
-            <div class="thumb-img-wrap">
-              ${
-                card.blank
-                  ? `<span style="font-size:12px;color:var(--text-muted);">Blank Page</span>`
-                  : `<img src="${card.thumbUrl}" alt="Page ${card.pageNumber}" style="transform:rotate(${card.rotation}deg);" />`
-              }
-            </div>
+            ${mediaHtml}
             <div class="thumb-footer">
               <span>#${idx + 1} · ${label}${srcBadge}</span>
               <div class="thumb-controls">
@@ -192,6 +265,7 @@ export function renderOrganizeWorkspace(root, tool, _caps, navigate) {
         `;
       })
       .join("");
+    bindLazyThumbs();
 
     grid.querySelectorAll(".thumb-card").forEach((el) => {
       const id = el.dataset.cardId;
@@ -292,37 +366,44 @@ export function renderOrganizeWorkspace(root, tool, _caps, navigate) {
     applyBtn.disabled = true;
     applyBtn.textContent = "Processing...";
     resultHost.innerHTML = "";
+    const onProgress = (p) => {
+      applyBtn.textContent = p.stage === "upload" ? `Uploading... ${p.percent}%` : "Processing...";
+    };
     try {
-      let res;
-      if (mode === "split") {
-        const fd = new FormData();
-        fd.append("file", state.sources[0].file);
-        const sm = sideControls.querySelector("#split-mode").value;
-        fd.append("mode", sm);
-        if (sm === "every_n") fd.append("chunk_size", sideControls.querySelector("#split-chunk").value || "1");
-        if (sm === "ranges") fd.append("ranges", sideControls.querySelector("#split-ranges").value || "");
-        res = await postFormForDownload("/api/organize/split", fd);
-      } else if (mode === "extract") {
-        const typed = sideControls.querySelector("#ext-range").value.trim();
-        const selectedNums = state.cards.filter((c) => c.selected && !c.blank).map((c) => c.pageNumber);
-        const spec = typed || selectedNums.join(",");
-        if (!spec) throw new Error("Select pages or enter a page range to extract.");
-        const fd = new FormData();
-        fd.append("file", state.sources[0].file);
-        fd.append("pages_spec", spec);
-        fd.append("separate", sideControls.querySelector("#ext-separate").checked ? "true" : "false");
-        res = await postFormForDownload("/api/organize/extract", fd);
-      } else if (mode === "delete") {
-        const typed = sideControls.querySelector("#del-range").value.trim();
-        const selectedNums = state.cards.filter((c) => c.selected && !c.blank).map((c) => c.pageNumber);
-        const spec = typed || selectedNums.join(",");
-        if (!spec) throw new Error("Select pages or enter page numbers to delete.");
-        const fd = new FormData();
-        fd.append("file", state.sources[0].file);
-        fd.append("pages_spec", spec);
-        res = await postFormForDownload("/api/organize/delete", fd);
-      } else {
-        // Unified plan endpoint handles organize, rotate, and merge seamlessly
+      const totalSourceBytes = state.sources.reduce((acc, s) => acc + (s.file?.size || 0), 0);
+      const preferClient = isCloud && (state.sources.some((s) => s.isLocal) || totalSourceBytes > CLOUD_DIRECT_LIMIT);
+
+      const runServer = async () => {
+        if (mode === "split") {
+          const fd = new FormData();
+          fd.append("file", state.sources[0].file);
+          const sm = sideControls.querySelector("#split-mode").value;
+          fd.append("mode", sm);
+          if (sm === "every_n") fd.append("chunk_size", sideControls.querySelector("#split-chunk").value || "1");
+          if (sm === "ranges") fd.append("ranges", sideControls.querySelector("#split-ranges").value || "");
+          return postFormForDownload("/api/organize/split", fd, { onProgress });
+        }
+        if (mode === "extract") {
+          const typed = sideControls.querySelector("#ext-range").value.trim();
+          const selectedNums = state.cards.filter((c) => c.selected && !c.blank).map((c) => c.pageNumber);
+          const spec = typed || selectedNums.join(",");
+          if (!spec) throw new Error("Select pages or enter a page range to extract.");
+          const fd = new FormData();
+          fd.append("file", state.sources[0].file);
+          fd.append("pages_spec", spec);
+          fd.append("separate", sideControls.querySelector("#ext-separate").checked ? "true" : "false");
+          return postFormForDownload("/api/organize/extract", fd, { onProgress });
+        }
+        if (mode === "delete") {
+          const typed = sideControls.querySelector("#del-range").value.trim();
+          const selectedNums = state.cards.filter((c) => c.selected && !c.blank).map((c) => c.pageNumber);
+          const spec = typed || selectedNums.join(",");
+          if (!spec) throw new Error("Select pages or enter page numbers to delete.");
+          const fd = new FormData();
+          fd.append("file", state.sources[0].file);
+          fd.append("pages_spec", spec);
+          return postFormForDownload("/api/organize/delete", fd, { onProgress });
+        }
         const fd = new FormData();
         state.sources.forEach((s) => fd.append("files", s.file));
         const plan = state.cards.map((c) =>
@@ -331,7 +412,54 @@ export function renderOrganizeWorkspace(root, tool, _caps, navigate) {
             : { sourceIndex: c.sourceIndex, pageNumber: c.pageNumber, rotation: c.rotation }
         );
         fd.append("plan_json", JSON.stringify(plan));
-        res = await postFormForDownload("/api/organize/plan", fd);
+        return postFormForDownload("/api/organize/plan", fd, { onProgress });
+      };
+
+      const runClient = async () => {
+        const localPdf = await import("../local_pdf.js");
+        if (mode === "split") {
+          const sm = sideControls.querySelector("#split-mode").value;
+          const chunkSize = sideControls.querySelector("#split-chunk")?.value || "1";
+          const ranges = sideControls.querySelector("#split-ranges")?.value || "";
+          return localPdf.localSplitPdf(state.sources[0].file, sm, { chunkSize, ranges });
+        }
+        if (mode === "extract") {
+          const typed = sideControls.querySelector("#ext-range").value.trim();
+          const selectedNums = state.cards.filter((c) => c.selected && !c.blank).map((c) => c.pageNumber);
+          const spec = typed || selectedNums.join(",");
+          if (!spec) throw new Error("Select pages or enter a page range to extract.");
+          const separate = sideControls.querySelector("#ext-separate").checked;
+          return localPdf.localExtractPages(state.sources[0].file, spec, separate);
+        }
+        if (mode === "delete") {
+          const typed = sideControls.querySelector("#del-range").value.trim();
+          const selectedNums = state.cards.filter((c) => c.selected && !c.blank).map((c) => c.pageNumber);
+          const spec = typed || selectedNums.join(",");
+          if (!spec) throw new Error("Select pages or enter page numbers to delete.");
+          return localPdf.localDeletePages(state.sources[0].file, spec);
+        }
+        const plan = state.cards.map((c) =>
+          c.blank
+            ? { blank: true, width: c.width || 595, height: c.height || 842 }
+            : { sourceIndex: c.sourceIndex, pageNumber: c.pageNumber, rotation: c.rotation }
+        );
+        return localPdf.localOrganizePlan(state.sources.map((s) => s.file), plan);
+      };
+
+      let res;
+      if (preferClient) {
+        try {
+          applyBtn.textContent = "Building in browser...";
+          res = await runClient();
+        } catch (clientErr) {
+          if (clientErr?.message === "ENCRYPTED_NEEDS_SERVER") {
+            res = await runServer();
+          } else {
+            throw clientErr;
+          }
+        }
+      } else {
+        res = await runServer();
       }
 
       renderResultBox(resultHost, res, (slug) => navigate(`#/tool/${slug}`));

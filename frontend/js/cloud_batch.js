@@ -26,7 +26,7 @@ function loadScriptOnce(src) {
   });
 }
 
-async function ensureVendors() {
+export async function ensurePdfLibAndZip() {
   if (window.PDFLib && window.fflate) return;
   if (!_vendorReadyPromise) {
     _vendorReadyPromise = Promise.all([
@@ -37,14 +37,21 @@ async function ensureVendors() {
   await _vendorReadyPromise;
 }
 
+const ensureVendors = ensurePdfLibAndZip;
+
 export async function splitPdfFileIntoBatches(file, maxBatchBytes = 3_200_000, onProgress = null) {
   await ensureVendors();
   const { PDFDocument } = window.PDFLib;
   const raw = await file.arrayBuffer();
-  const srcDoc = await PDFDocument.load(raw, { ignoreEncryption: true });
+  let srcDoc;
+  try {
+    srcDoc = await PDFDocument.load(raw);
+  } catch {
+    throw new Error("NEEDS_BLOB_RELAY");
+  }
   const totalPages = srcDoc.getPageCount();
   if (totalPages <= 1) {
-    throw new Error("This single-page PDF exceeds the 4.2 MB cloud upload limit. Compress or downscale the image first, or run locally.");
+    throw new Error("NEEDS_BLOB_RELAY");
   }
 
   const avgBytesPerPage = Math.max(50_000, raw.byteLength / totalPages);
@@ -67,10 +74,8 @@ export async function splitPdfFileIntoBatches(file, maxBatchBytes = 3_200_000, o
       take = Math.max(1, Math.floor(take * 0.65));
     }
 
-    if (savedBytes.byteLength > 4_150_000) {
-      throw new Error(
-        `Page ${cursor + 1} alone is ${(savedBytes.byteLength / (1024 * 1024)).toFixed(2)} MB, which exceeds Vercel's 4.5 MB single-request limit. Please reduce scan resolution or run locally.`
-      );
+    if (savedBytes.byteLength > 3_750_000) {
+      throw new Error("NEEDS_BLOB_RELAY");
     }
 
     const blob = new Blob([savedBytes], { type: "application/pdf" });
@@ -229,11 +234,26 @@ export async function mergeZipBlobs(blobs) {
   const out = {};
   let idx = 1;
   for (const b of blobs) {
-    const entries = unzipSync(new Uint8Array(await b.arrayBuffer()));
+    const bytes = new Uint8Array(await b.arrayBuffer());
+    const isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+    if (!isZip) {
+      const ext = b.type.includes("png") ? "png" : "jpg";
+      out[`page_${String(idx++).padStart(3, "0")}.${ext}`] = bytes;
+      continue;
+    }
+    const entries = unzipSync(bytes);
     for (const [name, data] of Object.entries(entries)) {
       const ext = name.includes(".") ? name.split(".").pop() : "jpg";
       out[`page_${String(idx++).padStart(3, "0")}.${ext}`] = data;
     }
   }
   return new Blob([zipSync(out, { level: 3 })], { type: "application/zip" });
+}
+
+export async function mergeTxtBlobs(blobs) {
+  const parts = [];
+  for (const b of blobs) {
+    parts.push(await b.text());
+  }
+  return new Blob([parts.join("\n\n--- Page Break ---\n\n")], { type: "text/plain;charset=utf-8" });
 }

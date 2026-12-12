@@ -31,7 +31,7 @@ export function renderDashboard(root, capabilities, navigate) {
         <div class="hero-metrics">
           <span class="hero-metric-pill"><strong>${activeCount}</strong> Active Tools</span>
           <span class="hero-metric-pill"><strong>Fidelity+</strong> Layout Engine</span>
-          <span class="hero-metric-pill"><strong>Private</strong> Zero Upload Limits</span>
+          <span class="hero-metric-pill"><strong>Up to 150 MB</strong> Cloud &amp; Local</span>
         </div>
       </div>
 
@@ -181,7 +181,7 @@ export function renderDashboard(root, capabilities, navigate) {
               const isSuggested = suggestedSlugs && suggestedSlugs.includes(t.slug);
               const badge = t.onHold
                 ? `<span class="badge badge-hold">On Hold</span>`
-                : t.optionalBinary && !capabilities?.binaries?.[t.optionalBinary]?.available
+                : t.optionalBinary && t.slug !== "pdf-to-pdfa" && !capabilities?.binaries?.[t.optionalBinary]?.available
                   ? `<span class="badge badge-opt" title="Uses fallback engine; optional binary improves conformance">Fallback</span>`
                   : "";
               const suggestedClass = isSuggested ? " is-suggested" : "";

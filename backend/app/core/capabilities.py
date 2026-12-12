@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import importlib.util
 import os
 import shutil
@@ -18,12 +19,9 @@ def _find_executable(names: list[str], extra_paths: list[str]) -> str | None:
             return found
     for raw in extra_paths:
         if "*" in raw:
-            parent = Path(raw.split("*")[0]).parent
-            pattern = Path(raw).name
-            if parent.exists():
-                for match in sorted(parent.glob(pattern), reverse=True):
-                    if match.is_file():
-                        return str(match)
+            matches = [m for m in sorted(glob.glob(raw), reverse=True) if Path(m).is_file()]
+            if matches:
+                return matches[0]
         elif Path(raw).is_file():
             return raw
     return None
@@ -62,13 +60,21 @@ def detect_libreoffice() -> str | None:
 @lru_cache(maxsize=1)
 def detect_ghostscript() -> str | None:
     """Return path to Ghostscript executable if installed."""
-    return _find_executable(
-        ["gswin64c", "gswin32c", "gs"],
-        [
-            r"C:\Program Files\gs\gs*\bin\gswin64c.exe",
-            r"C:\Program Files (x86)\gs\gs*\bin\gswin32c.exe",
-        ],
-    )
+    local_app = os.getenv("LOCALAPPDATA", "")
+    user_home = os.getenv("USERPROFILE", "")
+    extra = [
+        r"C:\Program Files\gs\gs*\bin\gswin64c.exe",
+        r"C:\Program Files\gs\gs*\bin\gswin64.exe",
+        r"C:\Program Files (x86)\gs\gs*\bin\gswin32c.exe",
+        r"C:\Program Files (x86)\gs\gs*\bin\gswin32.exe",
+        r"C:\gs\gs*\bin\gswin64c.exe",
+        r"C:\ProgramData\chocolatey\bin\gswin64c.exe",
+    ]
+    if local_app:
+        extra.append(str(Path(local_app) / "Programs" / "gs" / "gs*" / "bin" / "gswin64c.exe"))
+    if user_home:
+        extra.append(str(Path(user_home) / "scoop" / "apps" / "ghostscript" / "current" / "bin" / "gswin64c.exe"))
+    return _find_executable(["gswin64c", "gswin64", "gswin32c", "gs"], extra)
 
 
 @lru_cache(maxsize=1)
@@ -182,6 +188,9 @@ def get_capabilities(refresh: bool = False) -> dict[str, Any]:
     win_langs = detect_win_ocr_languages()
     office = detect_ms_office()
 
+    from .blob_relay import blob_relay_available
+    from .config import MAX_UPLOAD_BYTES
+
     return {
         "browsers": {"headless_pdf": chrome is not None, "path": chrome},
         "ms_office": office,
@@ -199,6 +208,11 @@ def get_capabilities(refresh: bool = False) -> dict[str, Any]:
             "pyhanko": has_module("pyhanko"),
             "openpyxl": has_module("openpyxl"),
             "docx": has_module("docx"),
+        },
+        "runtime": {
+            "cloud": bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV")),
+            "blob_relay": blob_relay_available(),
+            "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
         },
         "ai_tools_status": "on_hold",
     }

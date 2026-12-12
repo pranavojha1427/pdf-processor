@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import re
 import shutil
 import sqlite3
@@ -10,7 +11,7 @@ import uuid
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from fastapi import HTTPException, UploadFile
 
@@ -24,6 +25,61 @@ from .config import (
 )
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_BLOB_STAGE: contextvars.ContextVar[dict[str, dict[str, Any]] | None] = contextvars.ContextVar(
+    "_blob_stage", default=None
+)
+
+
+def set_blob_stage(mapping: dict[str, dict[str, Any]]) -> contextvars.Token:
+    """Attach pre-fetched Vercel Blob files to the current request context."""
+    return _BLOB_STAGE.set(mapping)
+
+
+def reset_blob_stage(token: contextvars.Token) -> None:
+    """Restore previous Blob staging context."""
+    _BLOB_STAGE.reset(token)
+
+
+def get_blob_stage() -> dict[str, dict[str, Any]]:
+    """Return pre-fetched Blob map for the current request, or empty dict."""
+    return _BLOB_STAGE.get() or {}
+
+
+def ensure_tmp_headroom(
+    exclude_dir: Path | None = None,
+    max_jobs_bytes: int = 200 * 1024 * 1024,
+) -> None:
+    """Prune expired and oldest job directories if temporary workspace exceeds max_jobs_bytes."""
+    cleanup_expired_jobs()
+    if not JOBS_DIR.exists():
+        return
+    entries: list[tuple[float, int, Path]] = []
+    total_size = 0
+    exclude_resolved = exclude_dir.resolve() if exclude_dir else None
+    for child in JOBS_DIR.iterdir():
+        if not child.is_dir():
+            continue
+        if exclude_resolved and child.resolve() == exclude_resolved:
+            continue
+        dir_bytes = 0
+        try:
+            for p in child.rglob("*"):
+                if p.is_file():
+                    dir_bytes += p.stat().st_size
+            mtime = child.stat().st_mtime
+        except OSError:
+            continue
+        total_size += dir_bytes
+        entries.append((mtime, dir_bytes, child))
+
+    if total_size <= max_jobs_bytes:
+        return
+    entries.sort(key=lambda item: item[0])  # oldest first
+    for _mtime, dir_bytes, child in entries:
+        shutil.rmtree(child, ignore_errors=True)
+        total_size -= dir_bytes
+        if total_size <= max_jobs_bytes // 2:
+            break
 
 
 def sanitize_filename(name: str | None, fallback: str = "document.pdf") -> str:
@@ -46,7 +102,26 @@ def make_job_dir(prefix: str = "job") -> Path:
 
 
 async def save_upload(upload: UploadFile, dest_dir: Path, custom_name: str | None = None) -> Path:
-    """Stream an UploadFile to disk while enforcing MAX_UPLOAD_BYTES."""
+    """Stream an UploadFile to disk while enforcing MAX_UPLOAD_BYTES (or move pre-fetched Blob file)."""
+    blob_stage = get_blob_stage()
+    raw_stub = upload.filename or ""
+    if raw_stub and raw_stub in blob_stage:
+        staged = blob_stage.pop(raw_stub)
+        orig_name = staged.get("filename") or "upload.bin"
+        staged_path = Path(staged["path"])
+        resolved_custom = custom_name.replace(raw_stub, orig_name) if custom_name else orig_name
+        filename = sanitize_filename(resolved_custom, "upload.bin")
+        target = dest_dir / filename
+        if target.exists():
+            target = dest_dir / f"{target.stem}_{uuid.uuid4().hex[:6]}{target.suffix}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(staged_path), str(target))
+        try:
+            upload.filename = orig_name
+        except Exception:
+            pass
+        return target
+
     filename = sanitize_filename(custom_name or upload.filename, "upload.bin")
     target = dest_dir / filename
     if target.exists():

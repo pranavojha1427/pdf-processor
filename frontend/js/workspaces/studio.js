@@ -1,9 +1,17 @@
 import {
+  CLOUD_DIRECT_LIMIT,
   consumeStagedFile,
   createPreviewSession,
   escapeHtml,
+  formatBytes,
+  getMaxUploadBytes,
+  inspectPreviewPage,
+  isCloudRuntime,
   postFormForDownload,
   renderResultBox,
+  resolvePreviewPageUrl,
+  resolveRawPreviewPdfUrl,
+  searchPreviewSession,
   showToast,
   triggerBlobDownload,
 } from "../api.js";
@@ -15,8 +23,12 @@ const PII_REGEX_PRESETS = {
   ssn: "\\b\\d{3}-\\d{2}-\\d{4}\\b",
 };
 
-export function renderStudioWorkspace(root, tool, _caps, navigate) {
+export function renderStudioWorkspace(root, tool, capabilities, navigate) {
   const mode = tool.mode || "reader";
+  const isCloud = isCloudRuntime(capabilities);
+  const maxBytes = getMaxUploadBytes(capabilities);
+  const maxMbLabel = Math.round(maxBytes / (1024 * 1024));
+  let studioThumbObserver = null;
 
   const state = {
     file: null,
@@ -61,7 +73,7 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
 
     <div id="st-dropzone" class="dropzone">
       <div class="dropzone-title">Drop a PDF here to open ${escapeHtml(tool.name)}</div>
-      <div class="dropzone-hint">High-DPI interactive page workspace running 100% locally</div>
+      <div class="dropzone-hint">High-DPI interactive page workspace running in-browser &middot; Up to ${maxMbLabel} MB</div>
     </div>
 
     <div id="st-studio-shell" class="studio-shell hidden">
@@ -107,9 +119,39 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
   const zoomLabel = root.querySelector("#st-zoom-label");
   const resultHost = root.querySelector("#st-result");
 
+  async function runStudioSave(btn, idleLabel, successMsg, endpoint, buildFormData) {
+    if (!state.file || !btn) return;
+    btn.disabled = true;
+    btn.textContent = "Preparing...";
+    try {
+      const fd = buildFormData();
+      const res = await postFormForDownload(endpoint, fd, {
+        onProgress: (p) => {
+          btn.textContent = p.stage === "upload" ? `Uploading... ${p.percent}%` : "Processing...";
+        },
+      });
+      renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
+      showToast(successMsg, "success");
+    } catch (err) {
+      showToast(err.message || "Operation failed.", "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = idleLabel;
+    }
+  }
+
   async function loadPdf(file) {
     if (!file) return;
+    if (file.size > maxBytes) {
+      showToast(`File (${formatBytes(file.size)}) exceeds maximum supported limit of ${maxMbLabel} MB.`, "error");
+      return;
+    }
     try {
+      if (state.session?.isLocal) {
+        const { releaseLocalPdfSession } = await import("../local_pdf.js");
+        releaseLocalPdfSession(state.session.session_id);
+      }
+      pgIndicator.textContent = "Loading PDF...";
       let pw = "";
       let session;
       try {
@@ -148,11 +190,20 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
 
   function renderThumbs() {
     if (!state.session) return;
+    if (studioThumbObserver) {
+      studioThumbObserver.disconnect();
+      studioThumbObserver = null;
+    }
+    const isLocal = Boolean(state.session.isLocal);
     thumbs.innerHTML = state.session.pages
       .map(
         (p) => `
       <div class="studio-thumb-item ${p.page_number === state.currentPage ? "active" : ""}" data-pno="${p.page_number}">
-        <img src="/api/preview/${state.session.session_id}/page/${p.page_number}?dpi=64" alt="Page ${p.page_number}" />
+        ${
+          isLocal
+            ? `<img class="st-lazy-thumb" data-thumb-pno="${p.page_number}" alt="Page ${p.page_number}" style="min-height:76px;background:rgba(148,163,184,0.12);" />`
+            : `<img src="/api/preview/${state.session.session_id}/page/${p.page_number}?dpi=64" alt="Page ${p.page_number}" />`
+        }
         <div style="margin-top:4px;">Page ${p.page_number}</div>
       </div>`
       )
@@ -160,6 +211,33 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
     thumbs.querySelectorAll("[data-pno]").forEach((el) =>
       el.addEventListener("click", () => goToPage(Number(el.dataset.pno)))
     );
+    if (isLocal) {
+      const sid = state.session.session_id;
+      const imgs = thumbs.querySelectorAll("img[data-thumb-pno]");
+      const loadThumb = async (imgEl) => {
+        const pno = Number(imgEl.dataset.thumbPno);
+        try {
+          const url = await resolvePreviewPageUrl(sid, pno, 64);
+          if (imgEl.isConnected) imgEl.src = url;
+        } catch {}
+      };
+      if ("IntersectionObserver" in window) {
+        studioThumbObserver = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                studioThumbObserver?.unobserve(entry.target);
+                loadThumb(entry.target);
+              }
+            }
+          },
+          { root: thumbs, rootMargin: "180px" }
+        );
+        imgs.forEach((im) => studioThumbObserver.observe(im));
+      } else {
+        imgs.forEach((im) => loadThumb(im));
+      }
+    }
   }
 
   async function goToPage(pno) {
@@ -172,8 +250,8 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
   async function ensurePageDetails(pno) {
     if (!state.session) return null;
     if (!state.pageDetails[pno]) {
-      const res = await fetch(`/api/preview/${state.session.session_id}/inspect/${pno}`);
-      if (res.ok) state.pageDetails[pno] = await res.json();
+      const info = await inspectPreviewPage(state.session.session_id, pno);
+      if (info) state.pageDetails[pno] = info;
     }
     return state.pageDetails[pno];
   }
@@ -186,7 +264,11 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
 
     const baseWidth = Math.round(680 * (state.zoomPct / 100));
     canvasWrap.style.width = `${baseWidth}px`;
-    pageImg.src = `/api/preview/${state.session.session_id}/page/${pno}?dpi=150`;
+    try {
+      pageImg.src = await resolvePreviewPageUrl(state.session.session_id, pno, 150);
+    } catch (err) {
+      showToast(err.message || "Could not render page preview.", "error");
+    }
 
     if (["edit", "redact", "forms"].includes(mode)) {
       await ensurePageDetails(pno);
@@ -562,11 +644,13 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
         <button type="button" class="btn btn-secondary btn-full" id="rd-open-native">Open Raw PDF in Browser Tab</button>
       `;
       sidebar.querySelectorAll("[data-jump]").forEach((b) => b.addEventListener("click", () => goToPage(Number(b.dataset.jump))));
-      sidebar.querySelector("#rd-open-native").addEventListener("click", () => window.open(`/api/preview/${state.session.session_id}/pdf`, "_blank"));
+      sidebar.querySelector("#rd-open-native").addEventListener("click", async () => {
+        const rawUrl = await resolveRawPreviewPdfUrl(state.session.session_id);
+        if (rawUrl) window.open(rawUrl, "_blank");
+      });
       sidebar.querySelector("#rd-search-btn").addEventListener("click", async () => {
         const q = sidebar.querySelector("#rd-search").value.trim();
-        const r = await fetch(`/api/preview/${state.session.session_id}/search?q=${encodeURIComponent(q)}`);
-        const data = await r.json();
+        const data = await searchPreviewSession(state.session.session_id, q);
         state.searchHits = data.hits || [];
         const host = sidebar.querySelector("#rd-search-results");
         if (!state.searchHits.length) {
@@ -629,14 +713,15 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
       });
       sidebar.querySelector("#ed-undo").addEventListener("click", () => { state.ops.pop(); renderOverlays(); });
       sidebar.querySelector("#ed-clear").addEventListener("click", () => { state.ops = []; renderOverlays(); });
-      sidebar.querySelector("#ed-apply").addEventListener("click", async () => {
-        const fd = new FormData();
-        fd.append("file", state.file);
-        fd.append("operations_json", JSON.stringify(state.ops));
-        const res = await postFormForDownload("/api/edit/apply", fd);
-        renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
-        showToast("PDF edits saved!", "success");
-      });
+      const edApply = sidebar.querySelector("#ed-apply");
+      edApply.addEventListener("click", () =>
+        runStudioSave(edApply, "Save Edited PDF", "PDF edits saved!", "/api/edit/apply", () => {
+          const fd = new FormData();
+          fd.append("file", state.file);
+          fd.append("operations_json", JSON.stringify(state.ops));
+          return fd;
+        })
+      );
       return;
     }
 
@@ -672,15 +757,16 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
       sidebar.querySelector("#an-color").addEventListener("input", (e) => { state.color = e.target.value; });
       sidebar.querySelector("#an-undo").addEventListener("click", () => { state.annots.pop(); renderOverlays(); });
       sidebar.querySelector("#an-clear").addEventListener("click", () => { state.annots = []; renderOverlays(); });
-      sidebar.querySelector("#an-apply").addEventListener("click", async () => {
-        const fd = new FormData();
-        fd.append("file", state.file);
-        fd.append("annotations_json", JSON.stringify(state.annots));
-        fd.append("flatten", sidebar.querySelector("#an-flatten").checked ? "true" : "false");
-        const res = await postFormForDownload("/api/edit/annotate", fd);
-        renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
-        showToast("Annotations saved!", "success");
-      });
+      const anApply = sidebar.querySelector("#an-apply");
+      anApply.addEventListener("click", () =>
+        runStudioSave(anApply, "Save Annotated PDF", "Annotations saved!", "/api/edit/annotate", () => {
+          const fd = new FormData();
+          fd.append("file", state.file);
+          fd.append("annotations_json", JSON.stringify(state.annots));
+          fd.append("flatten", sidebar.querySelector("#an-flatten").checked ? "true" : "false");
+          return fd;
+        })
+      );
       return;
     }
 
@@ -706,15 +792,36 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
       `;
       const sel = sidebar.querySelector("#cr-apply-to");
       sel.addEventListener("change", () => sidebar.querySelector("#cr-range-wrap").classList.toggle("hidden", sel.value !== "custom"));
-      sidebar.querySelector("#cr-apply").addEventListener("click", async () => {
-        const fd = new FormData();
-        fd.append("file", state.file);
-        fd.append("crop_norm_json", JSON.stringify(state.cropNorm));
-        fd.append("apply_to", sel.value);
-        if (sel.value === "custom") fd.append("pages_spec", sidebar.querySelector("#cr-pages").value);
-        const res = await postFormForDownload("/api/edit/crop", fd);
-        renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
-        showToast("Cropped PDF ready!", "success");
+      const crApply = sidebar.querySelector("#cr-apply");
+      crApply.addEventListener("click", async () => {
+        const pagesSpec = sel.value === "custom" ? sidebar.querySelector("#cr-pages").value : "";
+        if (isCloud && state.file && state.file.size > CLOUD_DIRECT_LIMIT) {
+          crApply.disabled = true;
+          crApply.textContent = "Cropping in browser...";
+          try {
+            const { localCropPdf } = await import("../local_pdf.js");
+            const res = await localCropPdf(state.file, state.cropNorm, sel.value, pagesSpec);
+            renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
+            showToast("Cropped PDF ready!", "success");
+            return;
+          } catch (err) {
+            if (err?.message !== "ENCRYPTED_NEEDS_SERVER") {
+              showToast(err.message || "Crop failed.", "error");
+              return;
+            }
+          } finally {
+            crApply.disabled = false;
+            crApply.textContent = "Apply Crop & Export";
+          }
+        }
+        await runStudioSave(crApply, "Apply Crop & Export", "Cropped PDF ready!", "/api/edit/crop", () => {
+          const fd = new FormData();
+          fd.append("file", state.file);
+          fd.append("crop_norm_json", JSON.stringify(state.cropNorm));
+          fd.append("apply_to", sel.value);
+          if (sel.value === "custom") fd.append("pages_spec", pagesSpec);
+          return fd;
+        });
       });
       return;
     }
@@ -757,20 +864,21 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
       });
       sidebar.querySelector("#rd-undo").addEventListener("click", () => { state.redactBoxes.pop(); renderOverlays(); renderSidebar(); });
       sidebar.querySelector("#rd-clear").addEventListener("click", () => { state.redactBoxes = []; renderOverlays(); renderSidebar(); });
-      sidebar.querySelector("#rd-apply").addEventListener("click", async () => {
-        const kws = sidebar.querySelector("#rd-keywords").value.split(",").map((s) => s.trim()).filter(Boolean);
-        const regexes = [];
-        sidebar.querySelectorAll("[data-pii]:checked").forEach((c) => regexes.push(PII_REGEX_PRESETS[c.dataset.pii]));
-        const fd = new FormData();
-        fd.append("file", state.file);
-        fd.append("boxes_json", JSON.stringify(state.redactBoxes));
-        fd.append("keywords_json", JSON.stringify(kws));
-        fd.append("regex_json", JSON.stringify(regexes));
-        fd.append("scrub_metadata", sidebar.querySelector("#rd-scrub").checked ? "true" : "false");
-        const res = await postFormForDownload("/api/edit/redact", fd);
-        renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
-        showToast("Redactions permanently applied!", "success");
-      });
+      const rdApply = sidebar.querySelector("#rd-apply");
+      rdApply.addEventListener("click", () =>
+        runStudioSave(rdApply, "Apply Permanent Redaction", "Redactions permanently applied!", "/api/edit/redact", () => {
+          const kws = sidebar.querySelector("#rd-keywords").value.split(",").map((s) => s.trim()).filter(Boolean);
+          const regexes = [];
+          sidebar.querySelectorAll("[data-pii]:checked").forEach((c) => regexes.push(PII_REGEX_PRESETS[c.dataset.pii]));
+          const fd = new FormData();
+          fd.append("file", state.file);
+          fd.append("boxes_json", JSON.stringify(state.redactBoxes));
+          fd.append("keywords_json", JSON.stringify(kws));
+          fd.append("regex_json", JSON.stringify(regexes));
+          fd.append("scrub_metadata", sidebar.querySelector("#rd-scrub").checked ? "true" : "false");
+          return fd;
+        })
+      );
       return;
     }
 
@@ -803,16 +911,17 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
           renderOverlays();
         });
       });
-      sidebar.querySelector("#fm-apply").addEventListener("click", async () => {
-        const fd = new FormData();
-        fd.append("file", state.file);
-        fd.append("field_values_json", JSON.stringify(state.formValues));
-        fd.append("flat_entries_json", JSON.stringify(state.flatFormEntries));
-        fd.append("flatten", sidebar.querySelector("#fm-flatten").checked ? "true" : "false");
-        const res = await postFormForDownload("/api/edit/forms/fill", fd);
-        renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
-        showToast("Form saved!", "success");
-      });
+      const fmApply = sidebar.querySelector("#fm-apply");
+      fmApply.addEventListener("click", () =>
+        runStudioSave(fmApply, "Save Filled Form", "Form saved!", "/api/edit/forms/fill", () => {
+          const fd = new FormData();
+          fd.append("file", state.file);
+          fd.append("field_values_json", JSON.stringify(state.formValues));
+          fd.append("flat_entries_json", JSON.stringify(state.flatFormEntries));
+          fd.append("flatten", sidebar.querySelector("#fm-flatten").checked ? "true" : "false");
+          return fd;
+        })
+      );
       return;
     }
 
@@ -940,24 +1049,21 @@ export function renderStudioWorkspace(root, tool, _caps, navigate) {
       const cryptoChk = sidebar.querySelector("#sg-crypto");
       cryptoChk.addEventListener("change", () => sidebar.querySelector("#sg-crypto-opts").classList.toggle("hidden", !cryptoChk.checked));
       sidebar.querySelector("#sg-undo").addEventListener("click", () => { state.signPlacements.pop(); renderOverlays(); });
-      sidebar.querySelector("#sg-apply").addEventListener("click", async () => {
-        const fd = new FormData();
-        fd.append("file", state.file);
-        fd.append("placements_json", JSON.stringify(state.signPlacements));
-        fd.append("add_crypto_signature", cryptoChk.checked ? "true" : "false");
-        fd.append("signer_name", sidebar.querySelector("#sg-signer-name").value || "Local Signer");
-        const pfxFile = sidebar.querySelector("#sg-pfx").files?.[0];
-        if (pfxFile) fd.append("cert_pfx", pfxFile);
-        const pfxPw = sidebar.querySelector("#sg-pfx-pw").value;
-        if (pfxPw) fd.append("cert_password", pfxPw);
-        try {
-          const res = await postFormForDownload("/api/sign/apply", fd);
-          renderResultBox(resultHost, res, (s) => navigate(`#/tool/${s}`));
-          showToast("Signed PDF ready!", "success");
-        } catch (err) {
-          showToast(err.message || "Signing failed.", "error");
-        }
-      });
+      const sgApply = sidebar.querySelector("#sg-apply");
+      sgApply.addEventListener("click", () =>
+        runStudioSave(sgApply, "Apply Signature & Save", "Signed PDF ready!", "/api/sign/apply", () => {
+          const fd = new FormData();
+          fd.append("file", state.file);
+          fd.append("placements_json", JSON.stringify(state.signPlacements));
+          fd.append("add_crypto_signature", cryptoChk.checked ? "true" : "false");
+          fd.append("signer_name", sidebar.querySelector("#sg-signer-name").value || "Local Signer");
+          const pfxFile = sidebar.querySelector("#sg-pfx").files?.[0];
+          if (pfxFile) fd.append("cert_pfx", pfxFile);
+          const pfxPw = sidebar.querySelector("#sg-pfx-pw").value;
+          if (pfxPw) fd.append("cert_password", pfxPw);
+          return fd;
+        })
+      );
     }
   }
 

@@ -43,14 +43,28 @@ export function showToast(msg, kind = "info") {
   setTimeout(() => el.remove(), 3600);
 }
 
+export const CLOUD_DIRECT_LIMIT = 3.5 * 1024 * 1024;
+export const MAX_UPLOAD_LIMIT_BYTES = 150 * 1024 * 1024;
+
+let _cachedCaps = null;
+
 export async function fetchCapabilities(refresh = false) {
   const res = await fetch(`/api/capabilities${refresh ? "?refresh=true" : ""}`);
   if (!res.ok) throw new Error("Failed to check system capabilities.");
-  return res.json();
+  _cachedCaps = await res.json();
+  return _cachedCaps;
 }
 
-export function isCloudRuntime(capabilities) {
+export function getMaxUploadBytes(capabilities = _cachedCaps) {
+  const mb = capabilities?.runtime?.max_upload_mb;
+  return Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : MAX_UPLOAD_LIMIT_BYTES;
+}
+
+export function isCloudRuntime(capabilities = _cachedCaps) {
   if (!capabilities) return false;
+  if (capabilities.runtime && typeof capabilities.runtime.cloud === "boolean") {
+    return capabilities.runtime.cloud;
+  }
   const b = capabilities.binaries || {};
   const mo = capabilities.ms_office || {};
   return Boolean(
@@ -65,15 +79,218 @@ export function isCloudRuntime(capabilities) {
   );
 }
 
-export async function postFormForDownload(endpoint, formData, { timeoutMs = 115000 } = {}) {
+function xhrSend({ method, url, headers = {}, body = null, onUploadProgress = null, timeoutMs = 120000 }) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.timeout = timeoutMs;
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+    if (xhr.upload && onUploadProgress) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) onUploadProgress(ev.loaded, ev.total);
+      };
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(xhr.responseText ? JSON.parse(xhr.responseText) : {});
+        } catch {
+          resolve({});
+        }
+      } else {
+        reject(new Error(`Cloud upload failed (HTTP ${xhr.status}): ${xhr.responseText || xhr.statusText}`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error while uploading large file."));
+    xhr.ontimeout = () => reject(new Error("Upload timed out while transferring part."));
+    xhr.send(body);
+  });
+}
+
+export async function uploadFileToBlobRelay(file, onByteProgress = null) {
+  const caps = _cachedCaps || (await fetchCapabilities().catch(() => null));
+  const maxBytes = getMaxUploadBytes(caps);
+  if (file.size > maxBytes) {
+    throw new Error(`File exceeds maximum supported size of ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+  }
+
+  const tokRes = await fetch("/api/blob/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename: file.name || "upload.bin", sizeBytes: file.size }),
+  });
+  const tok = await tokRes.json().catch(() => ({}));
+  if (!tokRes.ok) {
+    throw new Error(tok.detail || `Could not authorize cloud upload (${tokRes.status}).`);
+  }
+
+  const qs = `pathname=${encodeURIComponent(tok.pathname)}`;
+  const baseHeaders = {
+    authorization: `Bearer ${tok.clientToken}`,
+    "x-api-version": tok.apiVersion,
+    "x-vercel-blob-access": tok.access || "private",
+    "x-content-type": file.type || "application/octet-stream",
+  };
+
+  if (file.size <= 12 * 1024 * 1024) {
+    const out = await xhrSend({
+      method: "PUT",
+      url: `${tok.apiUrl}/?${qs}`,
+      headers: baseHeaders,
+      body: file,
+      onUploadProgress: onByteProgress ? (loaded) => onByteProgress(loaded) : null,
+      timeoutMs: 180000,
+    });
+    if (onByteProgress) onByteProgress(file.size);
+    return out.url;
+  }
+
+  // 8 MB S3/Vercel multipart upload (>5 MB non-final part rule) with concurrency & retry
+  const mpu = await xhrSend({
+    method: "POST",
+    url: `${tok.apiUrl}/mpu?${qs}`,
+    headers: { ...baseHeaders, "x-mpu-action": "create" },
+  });
+
+  const CHUNK_SIZE = 8 * 1024 * 1024;
+  const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+  const partLoaded = new Array(totalParts).fill(0);
+  const etags = new Array(totalParts);
+  const reportBytes = () => {
+    if (!onByteProgress) return;
+    onByteProgress(partLoaded.reduce((a, b) => a + b, 0));
+  };
+
+  let nextIdx = 0;
+  async function worker() {
+    while (nextIdx < totalParts) {
+      const idx = nextIdx++;
+      const start = idx * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const slice = file.slice(start, end);
+      let attempt = 0;
+      while (true) {
+        try {
+          const partRes = await xhrSend({
+            method: "POST",
+            url: `${tok.apiUrl}/mpu?${qs}`,
+            headers: {
+              ...baseHeaders,
+              "x-mpu-action": "upload",
+              "x-mpu-key": encodeURIComponent(mpu.key),
+              "x-mpu-upload-id": mpu.uploadId,
+              "x-mpu-part-number": String(idx + 1),
+            },
+            body: slice,
+            onUploadProgress: (loaded) => {
+              partLoaded[idx] = loaded;
+              reportBytes();
+            },
+            timeoutMs: 180000,
+          });
+          partLoaded[idx] = slice.size;
+          reportBytes();
+          etags[idx] = { partNumber: idx + 1, etag: partRes.etag };
+          break;
+        } catch (err) {
+          attempt++;
+          partLoaded[idx] = 0;
+          reportBytes();
+          if (attempt > 2) throw err;
+          await new Promise((r) => setTimeout(r, 800 * attempt));
+        }
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(3, totalParts) }, () => worker()));
+
+  const done = await xhrSend({
+    method: "POST",
+    url: `${tok.apiUrl}/mpu?${qs}`,
+    headers: {
+      ...baseHeaders,
+      "content-type": "application/json",
+      "x-mpu-action": "complete",
+      "x-mpu-upload-id": mpu.uploadId,
+      "x-mpu-key": encodeURIComponent(mpu.key),
+    },
+    body: JSON.stringify(etags),
+  });
+  return done.url;
+}
+
+async function prepareFormSubmission(formData, onProgress = null) {
+  const caps = _cachedCaps || (await fetchCapabilities().catch(() => null));
+  const maxBytes = getMaxUploadBytes(caps);
+  const entries = Array.from(formData.entries());
+  const fileEntries = entries.filter(([, val]) => val instanceof Blob && val.size > 0);
+  const totalBytes = fileEntries.reduce((acc, [, val]) => acc + val.size, 0);
+
+  if (totalBytes > maxBytes) {
+    throw new Error(`Upload size (${formatBytes(totalBytes)}) exceeds maximum supported limit of ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+  }
+
+  const useRelay = isCloudRuntime(caps) && caps?.runtime?.blob_relay && totalBytes > CLOUD_DIRECT_LIMIT;
+  if (!useRelay) {
+    return { body: formData, headers: {}, usedRelay: false };
+  }
+
+  const outFd = new FormData();
+  const manifest = [];
+  let completedBytes = 0;
+  let blobIdx = 0;
+
+  for (const [key, val] of entries) {
+    if (val instanceof Blob && val.size > 0) {
+      const idx = blobIdx++;
+      const stub = `__blob_ref_${idx}__`;
+      const origName = val.name || `upload_${idx}.bin`;
+      const baseDone = completedBytes;
+      const url = await uploadFileToBlobRelay(val, (loadedInFile) => {
+        if (onProgress) {
+          const totalLoaded = Math.min(totalBytes, baseDone + loadedInFile);
+          onProgress({
+            stage: "upload",
+            loaded: totalLoaded,
+            total: totalBytes,
+            percent: Math.round((totalLoaded / totalBytes) * 100),
+          });
+        }
+      });
+      completedBytes += val.size;
+      manifest.push({ stub, url, filename: origName });
+      outFd.append(key, new File([new Uint8Array(0)], stub, { type: val.type || "application/octet-stream" }));
+    } else {
+      outFd.append(key, val);
+    }
+  }
+
+  if (onProgress) onProgress({ stage: "processing", loaded: totalBytes, total: totalBytes, percent: 100 });
+  return {
+    body: outFd,
+    headers: { "X-Blob-Inputs": JSON.stringify(manifest) },
+    usedRelay: true,
+  };
+}
+
+export async function postFormForDownload(endpoint, formData, { timeoutMs = 260000, onProgress = null } = {}) {
+  const prep = await prepareFormSubmission(formData, onProgress);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res;
   try {
-    res = await fetch(endpoint, { method: "POST", body: formData, signal: controller.signal });
+    res = await fetch(endpoint, {
+      method: "POST",
+      body: prep.body,
+      headers: prep.headers,
+      signal: controller.signal,
+    });
   } catch (err) {
     if (err?.name === "AbortError") {
-      throw new Error("Processing timed out. For large/scanned PDFs on cloud, turn OCR Off or compress/split first.");
+      throw new Error("Processing timed out on server. For huge scanned PDFs, try Compress PDF or batch tools first.");
     }
     throw err;
   } finally {
@@ -81,7 +298,7 @@ export async function postFormForDownload(endpoint, formData, { timeoutMs = 1150
   }
   if (!res.ok) {
     let msg = res.status === 413
-      ? "File exceeds cloud upload limit (4.5 MB). Compress or split the PDF first, or run locally."
+      ? "Payload exceeded direct serverless limit (use a multi-page PDF batch or check file size <= 150 MB)."
       : `Request failed (${res.status})`;
     try {
       const err = await res.json();
@@ -111,18 +328,70 @@ export async function postFormForDownload(endpoint, formData, { timeoutMs = 1150
   };
 }
 
-export async function postFormJson(endpoint, formData) {
-  const res = await fetch(endpoint, { method: "POST", body: formData });
+export async function postFormJson(endpoint, formData, { onProgress = null } = {}) {
+  const prep = await prepareFormSubmission(formData, onProgress);
+  const res = await fetch(endpoint, { method: "POST", body: prep.body, headers: prep.headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
   return data;
 }
 
 export async function createPreviewSession(file, password = "") {
+  const caps = _cachedCaps || (await fetchCapabilities().catch(() => null));
+  const maxBytes = getMaxUploadBytes(caps);
+  if (file.size > maxBytes) {
+    throw new Error(`File exceeds maximum supported size of ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+  }
+  if (isCloudRuntime(caps) && file.size > CLOUD_DIRECT_LIMIT) {
+    const { loadLocalPdfSession } = await import("./local_pdf.js");
+    return loadLocalPdfSession(file, password);
+  }
   const fd = new FormData();
   fd.append("file", file);
   if (password) fd.append("password", password);
-  return postFormJson("/api/preview/session", fd);
+  try {
+    return await postFormJson("/api/preview/session", fd);
+  } catch (err) {
+    if ((err?.message || "").includes("413") || (err?.message || "").toLowerCase().includes("limit")) {
+      const { loadLocalPdfSession } = await import("./local_pdf.js");
+      return loadLocalPdfSession(file, password);
+    }
+    throw err;
+  }
+}
+
+export async function resolvePreviewPageUrl(sessionId, pageNumber, dpi = 120) {
+  if (String(sessionId || "").startsWith("local_")) {
+    const { renderLocalPageUrl } = await import("./local_pdf.js");
+    return renderLocalPageUrl(sessionId, pageNumber, dpi);
+  }
+  return `/api/preview/${sessionId}/page/${pageNumber}?dpi=${dpi}`;
+}
+
+export async function inspectPreviewPage(sessionId, pageNumber) {
+  if (String(sessionId || "").startsWith("local_")) {
+    const { inspectLocalPage } = await import("./local_pdf.js");
+    return inspectLocalPage(sessionId, pageNumber);
+  }
+  const res = await fetch(`/api/preview/${sessionId}/inspect/${pageNumber}`);
+  return res.ok ? res.json() : null;
+}
+
+export async function searchPreviewSession(sessionId, query) {
+  if (String(sessionId || "").startsWith("local_")) {
+    const { searchLocalSession } = await import("./local_pdf.js");
+    return { query, hits: await searchLocalSession(sessionId, query) };
+  }
+  const res = await fetch(`/api/preview/${sessionId}/search?q=${encodeURIComponent(query)}`);
+  return res.json();
+}
+
+export async function resolveRawPreviewPdfUrl(sessionId) {
+  if (String(sessionId || "").startsWith("local_")) {
+    const { getLocalRawPdfUrl } = await import("./local_pdf.js");
+    return getLocalRawPdfUrl(sessionId);
+  }
+  return `/api/preview/${sessionId}/pdf`;
 }
 
 export function triggerBlobDownload(blob, filename) {

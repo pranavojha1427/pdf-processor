@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
+from ..core.blob_relay import issue_client_upload_token
 from ..core.capabilities import get_capabilities
 from ..core.storage import make_job_dir, save_upload
 from ..services import preview as preview_svc
 from ._common import raise_mapped_error
 
 router = APIRouter(prefix="/api", tags=["system"])
+
+
+class BlobTokenRequest(BaseModel):
+    filename: str
+    sizeBytes: int = 0
 
 
 @router.get("/health")
@@ -21,6 +28,14 @@ def health() -> dict[str, str]:
 @router.get("/capabilities")
 def capabilities(refresh: bool = Query(default=False)) -> dict:
     return get_capabilities(refresh=refresh)
+
+
+@router.post("/blob/token")
+def create_blob_token(payload: BlobTokenRequest) -> dict:
+    try:
+        return issue_client_upload_token(payload.filename, size_bytes=payload.sizeBytes)
+    except Exception as exc:
+        raise_mapped_error(exc)
 
 
 @router.post("/preview/session")

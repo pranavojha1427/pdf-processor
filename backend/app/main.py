@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import shutil
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .core.blob_relay import delete_blobs, stream_blob_to_file, validate_blob_url
 from .core.config import FRONTEND_DIR
-from .core.storage import cleanup_expired_jobs, init_db
+from .core.storage import (
+    cleanup_expired_jobs,
+    ensure_tmp_headroom,
+    init_db,
+    make_job_dir,
+    reset_blob_stage,
+    sanitize_filename,
+    set_blob_stage,
+)
 from .routers import convert, edit, images, optimize_ocr, organize, security, share, system
 
 
@@ -42,6 +53,57 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def blob_relay_middleware(request: Request, call_next):
+    raw_header = request.headers.get("x-blob-inputs")
+    if not raw_header:
+        return await call_next(request)
+
+    try:
+        items = json.loads(raw_header)
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "Invalid X-Blob-Inputs header."})
+
+    if not isinstance(items, list) or len(items) > 20:
+        return JSONResponse(status_code=400, content={"detail": "Invalid or oversized blob manifest."})
+
+    stage_dir = make_job_dir("blobstage")
+    uploaded_urls: list[str] = []
+    stage_map: dict[str, dict[str, object]] = {}
+    token = None
+    try:
+        ensure_tmp_headroom(exclude_dir=stage_dir)
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ValueError("Invalid blob input entry.")
+            stub = str(item.get("stub") or "")
+            raw_url = str(item.get("url") or "")
+            orig_name = sanitize_filename(str(item.get("filename") or "upload.bin"), "upload.bin")
+            if not stub or not raw_url:
+                raise ValueError("Blob manifest entry missing stub or url.")
+            safe_url = validate_blob_url(raw_url)
+            uploaded_urls.append(safe_url)
+            dest = stage_dir / f"{idx:02d}_{orig_name}"
+            await stream_blob_to_file(safe_url, dest)
+            stage_map[stub] = {"path": dest, "filename": orig_name}
+
+        token = set_blob_stage(stage_map)
+        return await call_next(request)
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", None)
+        detail = getattr(exc, "detail", str(exc))
+        return JSONResponse(
+            status_code=status_code if isinstance(status_code, int) else 400,
+            content={"detail": detail},
+        )
+    finally:
+        if token is not None:
+            reset_blob_stage(token)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if uploaded_urls:
+            await delete_blobs(uploaded_urls)
 
 _extra_origins = [o.strip() for o in os.getenv("PDF_SUITE_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(

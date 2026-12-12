@@ -764,6 +764,64 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
                 self.assertIn("<mergeCell ", sheet_xml)
                 self.assertIn(">1250.5<", sheet_xml)
 
+    def test_11_pdfa_iso_archival_and_blob_relay(self) -> None:
+        from backend.app.services.optimize_ocr import convert_to_pdfa
+
+        # 1. Upgraded built-in ISO PDF/A archival builder (sRGB ICC OutputIntent, XMP pdfaid, baked widgets)
+        raw_acro = _make_sample_pdf(["Archive Page 1"], with_acroform=True)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            src = td_p / "src.pdf"
+            out = td_p / "out_pdfa.pdf"
+            src.write_bytes(raw_acro)
+            info = convert_to_pdfa(src, out, level="2b")
+            self.assertIn("PDF/A-2B", info["conformance"])
+            with pymupdf.open(out) as check:
+                self.assertGreater(len(check), 0)
+                if info["engine"] != "ghostscript":
+                    cat = check.pdf_catalog()
+                    oi_kind, _ = check.xref_get_key(cat, "OutputIntents")
+                    self.assertEqual(oi_kind, "array")
+                    xmp = check.get_xml_metadata()
+                    self.assertIn("<pdfaid:part>2</pdfaid:part>", xmp)
+                    self.assertEqual(list(check[0].widgets() or []), [])
+
+            # Encrypted PDF rejected cleanly before PDF/A
+            enc = td_p / "enc.pdf"
+            with pymupdf.open(src) as d:
+                d.save(enc, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="secret", owner_pw="owner")
+            with self.assertRaises(ValueError):
+                convert_to_pdfa(enc, td_p / "enc_out.pdf", level="1b")
+
+        # 2. Capabilities + Blob token 100 MB acceptance + SSRF URL guard
+        caps = self.client.get("/api/capabilities").json()
+        self.assertEqual(caps["runtime"]["max_upload_mb"], 150)
+
+        prev_tok = None
+        import os
+        prev_tok = os.environ.get("BLOB_READ_WRITE_TOKEN")
+        os.environ["BLOB_READ_WRITE_TOKEN"] = "vercel_blob_rw_TestStoreId123_secretvalue"
+        try:
+            r_ok = self.client.post("/api/blob/token", json={"filename": "book_120mb.pdf", "sizeBytes": 120 * 1024 * 1024})
+            self.assertEqual(r_ok.status_code, 200)
+            tok_data = r_ok.json()
+            self.assertTrue(tok_data["clientToken"].startswith("vercel_blob_client_TestStoreId123_"))
+
+            r_big = self.client.post("/api/blob/token", json={"filename": "huge_200mb.pdf", "sizeBytes": 200 * 1024 * 1024})
+            self.assertEqual(r_big.status_code, 413)
+
+            r_ssrf = self.client.post(
+                "/api/convert/pdfa",
+                files={"file": ("__blob_ref_0__", b"", "application/pdf")},
+                headers={"X-Blob-Inputs": json.dumps([{"stub": "__blob_ref_0__", "url": "https://evil.example.com/payload.pdf", "filename": "evil.pdf"}])},
+            )
+            self.assertEqual(r_ssrf.status_code, 400)
+        finally:
+            if prev_tok is None:
+                os.environ.pop("BLOB_READ_WRITE_TOKEN", None)
+            else:
+                os.environ["BLOB_READ_WRITE_TOKEN"] = prev_tok
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

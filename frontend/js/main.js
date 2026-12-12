@@ -51,13 +51,16 @@ function openCapabilitiesModal() {
     </div>
   `;
 
+  const rt = capabilities?.runtime || {};
   modalBody.innerHTML = `
     ${row("PyMuPDF + OpenCV + ReportLab + Cryptography", true, "Built-in core PDF, redaction, compression, signing & scanner engines")}
+    ${row("ISO PDF/A Archival Builder (Built-in)", true, "sRGB ICC OutputIntent, XMP metadata, font subsetting & flattened forms")}
+    ${row("Large-File Engine (Up to " + (rt.max_upload_mb || 150) + " MB)", true, rt.blob_relay ? "Browser pdf.js/pdf-lib + Encrypted Private Cloud Relay active" : "Direct server streaming + in-browser pdf.js/pdf-lib")}
     ${row("Microsoft Office COM (Word / Excel / PPT)", hasAnyOffice, hasAnyOffice ? `Exact native Office rendering (${["word", "excel", "powerpoint"].filter((k) => mo[k]).join(", ")})` : "Uses LibreOffice or Chrome HTML fallback")}
     ${row("Headless Chrome / Edge", capabilities?.browsers?.headless_pdf, capabilities?.browsers?.path || "Required for HTML/EPUB/CSV -> PDF")}
     ${row("Windows Built-in OCR", capabilities?.win_ocr?.available, (capabilities?.win_ocr?.languages || []).join(", ") || "Fallback when Tesseract absent")}
     ${row("LibreOffice (Optional)", b.libreoffice?.available, b.libreoffice?.path || "Fallback engine for Office/OpenOffice")}
-    ${row("Ghostscript (Optional)", b.ghostscript?.available, b.ghostscript?.path || "Enables strict ISO PDF/A & Ghostscript compression")}
+    ${row("Ghostscript (Optional)", b.ghostscript?.available, b.ghostscript?.path || "Optional CLI validator (Built-in ISO PDF/A active)")}
     ${row("Tesseract OCR (Optional)", b.tesseract?.available, b.tesseract?.path || "Multi-language OCR alternative to Windows OCR")}
     <p style="font-size:12.5px;color:var(--text-muted);margin:12px 0 6px;">
       To install optional free binaries cleanly on Windows using winget, run:

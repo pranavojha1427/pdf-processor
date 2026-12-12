@@ -102,7 +102,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "pdf-to-pdfa",
             name: "PDF to PDF/A",
-            desc: "Prepare archival PDF/A files by flattening forms, subsetting fonts, and embedding PDF/A XMP metadata.",
+            desc: "Build archival PDF/A files with embedded sRGB ICC OutputIntent, XMP metadata, font subsetting, and flattened forms.",
             workspace: "pipeline",
             endpoint: "/api/convert/pdfa",
             accept: ".pdf",

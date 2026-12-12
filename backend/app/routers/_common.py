@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import shutil
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
+
+from ..core.config import JOBS_DIR
 
 
 def _guess_media_type(fname: str) -> str:
@@ -46,9 +49,17 @@ def file_download(
         }
 
         def _iterfile():
-            with path.open("rb") as fh:
-                while chunk := fh.read(65536):
-                    yield chunk
+            try:
+                with path.open("rb") as fh:
+                    while chunk := fh.read(65536):
+                        yield chunk
+            finally:
+                if is_cloud:
+                    try:
+                        if path.parent.resolve().is_relative_to(JOBS_DIR.resolve()):
+                            shutil.rmtree(path.parent, ignore_errors=True)
+                    except OSError:
+                        pass
 
         return StreamingResponse(_iterfile(), media_type=media_type, headers=resp_headers)
 
