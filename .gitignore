@@ -23,3 +23,9 @@ data/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Vercel local project link
+.vercel/
+
+.vercel
+.env*
