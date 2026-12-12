@@ -213,7 +213,7 @@ export function renderDashboard(root, capabilities, navigate) {
         const tool = ALL_TOOLS.find((x) => x.slug === btn.dataset.slug);
         if (!tool) return;
         if (tool.onHold) {
-          showToast(`${tool.name} is currently on hold per your plan preference.`, "info");
+          showToast(`${tool.name} is coming soon.`, "info");
           return;
         }
         navigate(`#/tool/${tool.slug}`);

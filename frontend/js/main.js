@@ -62,10 +62,11 @@ function openCapabilitiesModal() {
     ${row("LibreOffice (Optional)", b.libreoffice?.available, b.libreoffice?.path || "Fallback engine for Office/OpenOffice")}
     ${row("Ghostscript (Optional)", b.ghostscript?.available, b.ghostscript?.path || "Optional CLI validator (Built-in ISO PDF/A active)")}
     ${row("Tesseract OCR (Optional)", b.tesseract?.available, b.tesseract?.path || "Multi-language OCR alternative to Windows OCR")}
-    <p style="font-size:12.5px;color:var(--text-muted);margin:12px 0 6px;">
-      To install optional free binaries cleanly on Windows using winget, run:
-    </p>
-    <pre class="code-block">powershell -ExecutionPolicy Bypass -File scripts/setup-tools.ps1</pre>
+    ${
+      rt.cloud
+        ? ""
+        : `<p style="font-size:12.5px;color:var(--text-muted);margin:12px 0 6px;">Optional local helper tools installer (Windows):</p><pre class="code-block">powershell -ExecutionPolicy Bypass -File scripts/setup-tools.ps1</pre>`
+    }
     <div style="margin-top:12px;display:flex;justify-content:flex-end;">
       <button type="button" class="btn btn-secondary btn-sm" id="cap-refresh-btn">Re-scan Installed Tools</button>
     </div>

@@ -68,7 +68,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "pdf-ocr",
             name: "PDF OCR",
-            desc: "Make scanned PDFs searchable using built-in Windows OCR (or Tesseract/RapidOCR).",
+            desc: "Convert scanned PDFs into searchable documents or extract plain text.",
             workspace: "pipeline",
             endpoint: "/api/ocr",
             accept: ".pdf",
@@ -248,18 +248,18 @@ export const TOOL_COLUMNS = [
               },
               {
                 key: "ocr",
-                label: "Scanned / Handwritten OCR",
+                label: "Scanned Page OCR",
                 type: "select",
                 default: "auto",
                 choices: [
-                  { value: "auto", label: "Auto (Fast — OCR <= 6 pages if local engine installed)" },
-                  { value: "off", label: "Off (Fastest — Embed scanned pages cleanly)" },
-                  { value: "on", label: "Force OCR (All scanned pages, local engine)" },
+                  { value: "auto", label: "Auto (Extract text from scanned pages)" },
+                  { value: "off", label: "Off (Keep scanned pages as clean images)" },
+                  { value: "on", label: "Force OCR (All pages)" },
                 ],
               },
               {
                 key: "enhance_scans",
-                label: "Clean Notebook / Scan Contrast (Brighten paper & sharpen ink)",
+                label: "Clean Scan Contrast (Brighten paper & sharpen ink)",
                 type: "checkbox",
                 default: false,
               },
@@ -317,7 +317,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "word-to-pdf",
             name: "Word to PDF",
-            desc: "Convert Word (.docx; plus .doc with LibreOffice) files into PDF.",
+            desc: "Convert Word (.docx, .doc) files into PDF.",
             workspace: "pipeline",
             endpoint: "/api/convert/office-to-pdf",
             accept: ".docx,.doc",
@@ -327,7 +327,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "excel-to-pdf",
             name: "Excel to PDF",
-            desc: "Convert Excel (.xlsx; plus .xls with LibreOffice) workbooks into formatted PDF tables.",
+            desc: "Convert Excel (.xlsx, .xls) workbooks into formatted PDF tables.",
             workspace: "pipeline",
             endpoint: "/api/convert/office-to-pdf",
             accept: ".xlsx,.xls",
@@ -337,7 +337,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "ppt-to-pdf",
             name: "PPT to PDF",
-            desc: "Convert PowerPoint (.pptx; plus .ppt with LibreOffice) decks into paged PDFs.",
+            desc: "Convert PowerPoint (.pptx, .ppt) decks into paged PDFs.",
             workspace: "pipeline",
             endpoint: "/api/convert/office-to-pdf",
             accept: ".pptx,.ppt",
@@ -477,7 +477,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "pages-to-pdf",
             name: "Pages to PDF",
-            desc: "Extract embedded QuickLook PDF preview from Apple .pages bundles (or via LibreOffice).",
+            desc: "Convert Apple Pages (.pages) documents into PDF.",
             workspace: "pipeline",
             endpoint: "/api/convert/pages-to-pdf",
             accept: ".pages",
@@ -560,7 +560,7 @@ export const TOOL_COLUMNS = [
             ],
           },
           { slug: "pdf-form-filler", name: "PDF Form Filler", desc: "Fill interactive AcroForm fields or place text/checkmarks on flat PDF forms.", workspace: "studio", mode: "forms", accept: ".pdf", color: "#0d9488", glyph: "form" },
-          { slug: "share-pdf", name: "Share PDF", desc: "Generate an expiring local/LAN share link, optional PIN, and QR code.", workspace: "share_sign", mode: "share", accept: ".pdf", color: "#0d9488", glyph: "share" },
+          { slug: "share-pdf", name: "Share PDF", desc: "Generate an expiring share link with optional PIN and QR code.", workspace: "share_sign", mode: "share", accept: ".pdf", color: "#0d9488", glyph: "share" },
         ],
       },
     ],
@@ -630,11 +630,11 @@ export const TOOL_COLUMNS = [
       {
         title: "AI PDF",
         tools: [
-          { slug: "ai-pdf-assistant", name: "AI PDF Assistant", desc: "On Hold — scheduled for AI integration phase.", onHold: true, color: "#1d4ed8", badgeText: "AI" },
-          { slug: "chat-with-pdf", name: "Chat with PDF", desc: "On Hold — scheduled for AI integration phase.", onHold: true, color: "#1d4ed8", glyph: "ai" },
-          { slug: "ai-pdf-summarizer", name: "AI PDF Summarizer", desc: "On Hold — scheduled for AI integration phase.", onHold: true, color: "#1d4ed8", glyph: "ai" },
-          { slug: "translate-pdf", name: "Translate PDF", desc: "On Hold — scheduled for AI integration phase.", onHold: true, color: "#1d4ed8", glyph: "ai" },
-          { slug: "ai-question-generator", name: "AI Question Generator", desc: "On Hold — scheduled for AI integration phase.", onHold: true, color: "#1d4ed8", glyph: "ai" },
+          { slug: "ai-pdf-assistant", name: "AI PDF Assistant", desc: "AI-powered PDF assistant — coming soon.", onHold: true, color: "#1d4ed8", badgeText: "AI" },
+          { slug: "chat-with-pdf", name: "Chat with PDF", desc: "Interactive Q&A with PDFs — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
+          { slug: "ai-pdf-summarizer", name: "AI PDF Summarizer", desc: "Automatic document summaries — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
+          { slug: "translate-pdf", name: "Translate PDF", desc: "Full-document translation — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
+          { slug: "ai-question-generator", name: "AI Question Generator", desc: "Generate quiz questions from PDFs — coming soon.", onHold: true, color: "#1d4ed8", glyph: "ai" },
         ],
       },
       {

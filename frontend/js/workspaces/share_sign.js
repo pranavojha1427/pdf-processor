@@ -35,7 +35,7 @@ function renderShareCreate(root, tool) {
         <div class="dropzone" id="sh-dz">
           <input type="file" id="sh-file" accept=".pdf" hidden />
           <div class="dropzone-title" id="sh-fname">${file ? escapeHtml(file.name) : "Drop or click to choose a PDF to share"}</div>
-          <div class="dropzone-hint">Creates an expiring link hosted locally on your machine (LAN or tunnel reachable)</div>
+          <div class="dropzone-hint">Create an expiring share link with optional PIN and download limit</div>
         </div>
         <div id="sh-result" style="margin-top:16px;"></div>
       </div>

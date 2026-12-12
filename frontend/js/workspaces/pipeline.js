@@ -58,21 +58,11 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
     })
     .join("");
 
-  let noticeHtml = "";
   const mo = capabilities?.ms_office || {};
-  if (tool.slug === "pdf-to-word") {
-    noticeHtml = `<div class="alert-info">Printed PDFs extract as editable paragraphs &amp; tables. Real pen-on-paper handwritten copy pages embed cleanly as images inside <code>.docx</code> &mdash; enable <strong>Clean Notebook / Scan Contrast</strong> below for brighter paper &amp; sharper ink (full human handwriting transcription requires AI Vision, which is currently On Hold).</div>`;
-  } else if (tool.slug === "pdf-to-pdfa" && !capabilities?.binaries?.ghostscript?.available) {
-    noticeHtml = isCloud
-      ? `<div class="alert-info">Built-in ISO PDF/A archival builder is active (flattens annotations &amp; forms, scrubs active scripts, subsets fonts, embeds IEC sRGB ICC OutputIntent &amp; synchronized XMP metadata).</div>`
-      : `<div class="alert-info">Built-in ISO PDF/A archival builder is active (sRGB ICC OutputIntent, XMP metadata, font subsetting, flattened forms). Optionally install Ghostscript via <code>scripts/setup-tools.ps1</code> for strict Ghostscript CLI conformance.</div>`;
-  } else if (
-    ["word-to-pdf", "excel-to-pdf", "ppt-to-pdf"].includes(tool.slug) &&
-    !capabilities?.binaries?.libreoffice?.available &&
-    !(tool.slug === "word-to-pdf" ? mo.word : tool.slug === "excel-to-pdf" ? mo.excel : mo.powerpoint)
-  ) {
-    noticeHtml = `<div class="alert-warn">Modern OOXML (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>) converts via built-in Chrome headless. Legacy binary <code>.doc/.xls/.ppt</code> requires Microsoft Office or LibreOffice (see Engine Status).</div>`;
-  }
+  const hasOfficeOrLibreForTool = Boolean(
+    capabilities?.binaries?.libreoffice?.available ||
+    (tool.slug === "word-to-pdf" ? mo.word : tool.slug === "excel-to-pdf" ? mo.excel : mo.powerpoint)
+  );
 
   root.innerHTML = `
     <div class="ws-header">
@@ -103,7 +93,6 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
 
       <aside class="card">
         <h3>Options</h3>
-        ${noticeHtml}
         <form id="pl-options-form">
           ${optsHtml || `<p style="font-size:13px;color:var(--text-muted);margin-top:0;">Ready to process with default quality settings.</p>`}
           <button type="submit" class="btn btn-primary btn-full" id="pl-run-btn" style="margin-top:10px;">
@@ -132,18 +121,14 @@ export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
 
   function renderQueue() {
     const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
-    const canCloudBatch =
-      isCloud &&
-      files.length === 1 &&
-      files[0].name.toLowerCase().endsWith(".pdf") &&
-      CLOUD_BATCH_OUTPUTS[tool.slug] &&
-      totalBytes > CLOUD_DIRECT_LIMIT;
+    const hasLegacyOffice =
+      ["word-to-pdf", "excel-to-pdf", "ppt-to-pdf"].includes(tool.slug) &&
+      !hasOfficeOrLibreForTool &&
+      files.some((f) => /\.(doc|xls|ppt)$/i.test(f.name || ""));
     if (totalBytes > maxBytes) {
       cloudSizeWarn.innerHTML = `<div class="alert-warn" style="margin-top:12px;margin-bottom:0;">Total size is ${formatBytes(totalBytes)}, exceeding the ${maxMbLabel} MB per-job limit.</div>`;
-    } else if (canCloudBatch) {
-      cloudSizeWarn.innerHTML = `<div class="alert-info" style="margin-top:12px;margin-bottom:0;">Large PDF (${formatBytes(totalBytes)}): auto-splits into parallel batches (with secure ${maxMbLabel} MB cloud relay fallback for huge single pages).</div>`;
-    } else if (isCloud && totalBytes > CLOUD_DIRECT_LIMIT) {
-      cloudSizeWarn.innerHTML = `<div class="alert-info" style="margin-top:12px;margin-bottom:0;">Large file (${formatBytes(totalBytes)}): uses encrypted multipart cloud upload (supports up to ${maxMbLabel} MB).</div>`;
+    } else if (hasLegacyOffice) {
+      cloudSizeWarn.innerHTML = `<div class="alert-warn" style="margin-top:12px;margin-bottom:0;">Legacy binary <code>.doc/.xls/.ppt</code> files require LibreOffice or Microsoft Office. Save as <code>.docx/.xlsx/.pptx</code> to convert online.</div>`;
     } else {
       cloudSizeWarn.innerHTML = "";
     }
