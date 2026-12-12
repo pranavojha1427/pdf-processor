@@ -409,16 +409,17 @@ export function renderResultBox(container, result, onHandoffTool) {
   const file = new File([result.blob], result.filename, { type: result.blob.type || "application/octet-stream" });
   const isPdf = result.filename.toLowerCase().endsWith(".pdf");
 
+  const headers = result.headers || {};
   const statsLines = [];
-  if (result.headers.savedPercent !== null) {
+  if (headers.savedPercent != null) {
     statsLines.push(
-      `Compressed from ${formatBytes(Number(result.headers.originalBytes))} to ${formatBytes(Number(result.headers.compressedBytes))} (${result.headers.savedPercent}% saved, engine: ${result.headers.engine})`
+      `Compressed from ${formatBytes(Number(headers.originalBytes))} to ${formatBytes(Number(headers.compressedBytes))} (${headers.savedPercent}% saved, engine: ${headers.engine})`
     );
   }
-  if (result.headers.conformance) statsLines.push(`Archival profile: ${result.headers.conformance}`);
-  if (result.headers.engine && result.headers.savedPercent === null) statsLines.push(`Engine: ${result.headers.engine}`);
-  if (result.headers.redactionCount !== null) statsLines.push(`Redactions applied permanently: ${result.headers.redactionCount}`);
-  if (result.headers.cryptoSigned === "true") statsLines.push(`PKCS#7 cryptographic signature attached (${result.headers.certMode})`);
+  if (headers.conformance) statsLines.push(`Archival profile: ${headers.conformance}`);
+  if (headers.engine && headers.savedPercent == null) statsLines.push(`Engine: ${headers.engine}`);
+  if (headers.redactionCount != null) statsLines.push(`Redactions applied permanently: ${headers.redactionCount}`);
+  if (headers.cryptoSigned === "true") statsLines.push(`PKCS#7 cryptographic signature attached (${headers.certMode})`);
 
   container.innerHTML = `
     <div class="result-card">
