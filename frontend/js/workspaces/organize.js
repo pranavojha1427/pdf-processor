@@ -10,8 +10,8 @@ import {
   renderResultBox,
   resolvePreviewPageUrl,
   showToast,
-} from "../api.js";
-import { renderToolIcon } from "../icons.js";
+} from "../api.js?v=20261213f";
+import { renderToolIcon } from "../icons.js?v=20261213f";
 
 export function renderOrganizeWorkspace(root, tool, capabilities, navigate) {
   const mode = tool.mode || "organize";

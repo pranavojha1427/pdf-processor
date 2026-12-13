@@ -1,6 +1,6 @@
-import { TOOL_COLUMNS, ALL_TOOLS, suggestToolsForExtension } from "../catalog.js";
-import { escapeHtml, setStagedFile, showToast } from "../api.js";
-import { renderToolIcon } from "../icons.js";
+import { TOOL_COLUMNS, ALL_TOOLS, suggestToolsForExtension } from "../catalog.js?v=20261213f";
+import { escapeHtml, setStagedFile, showToast } from "../api.js?v=20261213f";
+import { renderToolIcon } from "../icons.js?v=20261213f";
 
 const MOBILE_CAT_FILTERS = [
   { id: "all", label: "All Tools", titles: null },

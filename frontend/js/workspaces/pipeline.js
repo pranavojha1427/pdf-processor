@@ -8,8 +8,8 @@ import {
   postFormForDownload,
   renderResultBox,
   showToast,
-} from "../api.js";
-import { renderToolIcon } from "../icons.js";
+} from "../api.js?v=20261213f";
+import { renderToolIcon } from "../icons.js?v=20261213f";
 
 export function renderPipelineWorkspace(root, tool, capabilities, navigate) {
   let files = [];

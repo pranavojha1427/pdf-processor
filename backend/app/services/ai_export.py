@@ -819,12 +819,55 @@ def _export_xlsx(data: dict[str, Any], out_path: Path) -> Path:
     return out_path
 
 
+def _normalize_and_validate_export_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Ensure export data is non-empty and recover fallback sections from raw text if structured arrays are empty."""
+    if not isinstance(data, dict):
+        raise ValueError("Missing structured analysis data to export.")
+
+    has_nb = any(isinstance(pg, dict) and bool(pg.get("blocks")) for pg in (data.get("notebook_pages") or []))
+    has_secs = any(
+        isinstance(s, dict)
+        and (str(s.get("heading") or "").strip() or str(s.get("explanation") or "").strip() or s.get("key_points") or s.get("formulas"))
+        for s in (data.get("sections") or [])
+    )
+    has_tables = any(isinstance(t, dict) and bool(t.get("headers")) for t in (data.get("tables") or []))
+    has_takeaways = any(str(t).strip() for t in (data.get("takeaways") or []))
+    has_overview = bool(str(data.get("overview") or "").strip())
+
+    if has_nb or has_secs or has_tables or has_takeaways or has_overview:
+        return data
+
+    raw = str(data.get("extracted_raw_text") or "").strip()
+    if raw:
+        chunks = re.split(r"(?:^|\n)###\s+(Page\s+\d+[^\n]*)\n", raw)
+        recovered: list[dict[str, Any]] = []
+        if len(chunks) >= 3:
+            for idx in range(1, len(chunks) - 1, 2):
+                body = chunks[idx + 1].strip()
+                if body:
+                    recovered.append({"heading": chunks[idx].strip(), "explanation": body, "key_points": [], "formulas": []})
+        if not recovered:
+            for start in range(0, len(raw), 2400):
+                part = raw[start : start + 2400].strip()
+                if part:
+                    recovered.append({"heading": f"Page Section {len(recovered) + 1}", "explanation": part, "key_points": [], "formulas": []})
+        if recovered:
+            return {
+                **data,
+                "title": str(data.get("title") or "").strip() or "Transcribed Document",
+                "sections": recovered,
+            }
+
+    raise ValueError("AI returned empty analysis content — nothing to export. Please try analyzing again.")
+
+
 def export_structured_document(data: dict[str, Any], fmt: str, out_path: Path) -> tuple[Path, dict[str, str]]:
     """Export structured AI concept JSON into requested format and return (path, extra_headers)."""
     clean_fmt = (fmt or "pdf").strip().lower().lstrip(".")
     if clean_fmt not in SUPPORTED_AI_EXPORT_FORMATS:
         raise ValueError(f"Unsupported AI export format '{fmt}'.")
 
+    data = _normalize_and_validate_export_data(data)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if clean_fmt == "pdf":
         return _export_pdf(data, out_path), {}

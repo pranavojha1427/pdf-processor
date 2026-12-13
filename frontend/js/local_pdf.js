@@ -3,7 +3,7 @@
  * powered by vendored pdf.js + pdf-lib + fflate (zero server uploads required).
  */
 
-import { ensurePdfLibAndZip } from "./cloud_batch.js";
+import { ensurePdfLibAndZip } from "./cloud_batch.js?v=20261213f";
 
 let _pdfjsPromise = null;
 const _sessions = new Map();

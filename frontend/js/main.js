@@ -1,16 +1,16 @@
-import { escapeHtml, fetchCapabilities } from "./api.js";
-import { findToolBySlug } from "./catalog.js";
-import { renderAiWorkspace } from "./workspaces/ai_workspace.js";
-import { renderDashboard } from "./workspaces/dashboard.js";
-import { renderOrganizeWorkspace } from "./workspaces/organize.js";
-import { renderPipelineWorkspace } from "./workspaces/pipeline.js";
-import { renderScannerWorkspace } from "./workspaces/scanner.js";
+import { escapeHtml, fetchCapabilities } from "./api.js?v=20261213f";
+import { findToolBySlug } from "./catalog.js?v=20261213f";
+import { renderAiWorkspace } from "./workspaces/ai_workspace.js?v=20261213f";
+import { renderDashboard } from "./workspaces/dashboard.js?v=20261213f";
+import { renderOrganizeWorkspace } from "./workspaces/organize.js?v=20261213f";
+import { renderPipelineWorkspace } from "./workspaces/pipeline.js?v=20261213f";
+import { renderScannerWorkspace } from "./workspaces/scanner.js?v=20261213f";
 import {
   renderShareLanding,
   renderShareOrRequestSignWorkspace,
   renderSignerPortal,
-} from "./workspaces/share_sign.js";
-import { renderStudioWorkspace } from "./workspaces/studio.js";
+} from "./workspaces/share_sign.js?v=20261213f";
+import { renderStudioWorkspace } from "./workspaces/studio.js?v=20261213f";
 
 const appRoot = document.getElementById("app-root");
 const capPill = document.getElementById("btn-capabilities");

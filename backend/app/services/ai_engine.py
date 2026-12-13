@@ -22,10 +22,10 @@ GEMINI_NATIVE_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
 # Verified active models on live keys + standard fallback slugs (fastest reliable models first)
-GROQ_TEXT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"]
-GROQ_VISION_MODELS = ["qwen/qwen3.8-27b", "meta-models/muse-spark-open"]
+GROQ_TEXT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+GROQ_VISION_MODELS = ["qwen/qwen3.8-27b"]
 
-GEMINI_MODELS = ["gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash"]
+GEMINI_MODELS = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"]
 
 OLLAMA_VISION_FALLBACKS = ["llama3.2-vision", "qwen2.5vl", "gemma3", "llava"]
 OLLAMA_TEXT_FALLBACKS = ["llama3.2", "llama3.1", "qwen2.5", "gemma3", "mistral"]
@@ -82,7 +82,7 @@ def resolve_ai_candidates(
             candidates.append(("gemini", mk))
         if gk:
             candidates.append(("groq", gk))
-        if ol or (allow_ollama_auto and not (os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))):
+        if ol or (allow_ollama_auto and not candidates and not (os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))):
             candidates.append(("ollama", ol or DEFAULT_OLLAMA_URL))
 
     if not candidates:
@@ -119,6 +119,43 @@ _NOTEBOOK_RESPONSE_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["blocks"],
+}
+
+_CONCEPT_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "title": {"type": "STRING"},
+        "subtitle": {"type": "STRING"},
+        "subject_area": {"type": "STRING"},
+        "overview": {"type": "STRING"},
+        "sections": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "heading": {"type": "STRING"},
+                    "explanation": {"type": "STRING"},
+                    "key_points": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "formulas": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["heading"],
+            },
+        },
+        "tables": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "headers": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "rows": {"type": "ARRAY", "items": {"type": "ARRAY", "items": {"type": "STRING"}}},
+                },
+                "required": ["headers", "rows"],
+            },
+        },
+        "takeaways": {"type": "ARRAY", "items": {"type": "STRING"}},
+    },
+    "required": ["title", "sections"],
 }
 
 
@@ -253,7 +290,7 @@ def _close_truncated_json(cleaned: str) -> dict[str, Any] | None:
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     """Parse JSON safely from model output, repairing common missing-comma/quote/truncation issues."""
-    txt = (raw_text or "").strip()
+    txt = re.sub(r"<think>.*?</think>", "", str(raw_text or ""), flags=re.DOTALL | re.IGNORECASE).strip()
     if not txt:
         raise ValueError("AI provider returned an empty response.")
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", txt, flags=re.DOTALL | re.IGNORECASE)
@@ -377,7 +414,7 @@ async def call_ai_completion(
     last_error = "AI call failed."
 
     has_ollama = any(p == "ollama" for p, _ in candidates)
-    timeout = httpx.Timeout(90.0 if has_ollama else 35.0, connect=8.0)
+    timeout = httpx.Timeout(90.0 if has_ollama else 24.0, connect=8.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         for prov, cred in candidates:
             if prov == "gemini":
@@ -755,6 +792,59 @@ def _collapse_pages_text(pages: list[dict[str, Any]], max_chars: int = 24000) ->
     return "\n\n".join(parts)[:max_chars]
 
 
+def _ensure_non_empty_concept_structure(
+    concept: dict[str, Any],
+    *,
+    default_title: str,
+    source_text: str,
+) -> dict[str, Any]:
+    """Ensure parsed concept/summary JSON always has a non-empty title and usable content sections."""
+    if not isinstance(concept, dict):
+        concept = {}
+    if not str(concept.get("title") or "").strip():
+        concept["title"] = default_title
+    concept["subtitle"] = str(concept.get("subtitle") or "").strip()
+    concept["subject_area"] = str(concept.get("subject_area") or "").strip()
+    concept["overview"] = str(concept.get("overview") or "").strip()
+    sections = concept.get("sections") if isinstance(concept.get("sections"), list) else []
+    tables = concept.get("tables") if isinstance(concept.get("tables"), list) else []
+    takeaways = concept.get("takeaways") if isinstance(concept.get("takeaways"), list) else []
+
+    has_sec = any(
+        isinstance(s, dict)
+        and (
+            str(s.get("heading") or "").strip()
+            or str(s.get("explanation") or "").strip()
+            or s.get("key_points")
+            or s.get("formulas")
+        )
+        for s in sections
+    )
+    if not (has_sec or concept["overview"] or tables or takeaways):
+        # Auto-recover structured sections directly from extracted page text so exports are never blank
+        raw = str(source_text or "").strip()
+        chunks = re.split(r"(?:^|\n)###\s+(Page\s+\d+[^\n]*)\n", raw)
+        recovered: list[dict[str, Any]] = []
+        if len(chunks) >= 3:
+            for idx in range(1, len(chunks) - 1, 2):
+                body = chunks[idx + 1].strip()
+                if body:
+                    recovered.append({"heading": chunks[idx].strip(), "explanation": body, "key_points": [], "formulas": []})
+        if not recovered and raw:
+            for start in range(0, len(raw), 2400):
+                part = raw[start : start + 2400].strip()
+                if part:
+                    recovered.append({"heading": f"Section {len(recovered) + 1}", "explanation": part, "key_points": [], "formulas": []})
+        sections = recovered
+        if not concept["overview"] and recovered:
+            concept["overview"] = f"Extracted and organized {len(recovered)} page section(s) from the uploaded document."
+
+    concept["sections"] = sections
+    concept["tables"] = tables
+    concept["takeaways"] = takeaways
+    return concept
+
+
 async def analyze_concept_structured(
     pages: list[dict[str, Any]],
     *,
@@ -809,6 +899,7 @@ EXTRACTED CONTENT:
         provider=provider,
         needs_vision=False,
         json_mode=True,
+        response_schema=_CONCEPT_RESPONSE_SCHEMA,
         groq_key=groq_key,
         gemini_key=gemini_key,
         ollama_url=ollama_url,
@@ -816,13 +907,11 @@ EXTRACTED CONTENT:
         max_tokens=3200 if is_groq else (4400 if len(pages) > 10 else 3400),
     )
     concept = _extract_json_object(res["content"])
-    concept.setdefault("title", "AI Concept Analysis")
-    concept.setdefault("subtitle", "")
-    concept.setdefault("subject_area", "")
-    concept.setdefault("overview", "")
-    concept.setdefault("sections", [])
-    concept.setdefault("tables", [])
-    concept.setdefault("takeaways", [])
+    concept = _ensure_non_empty_concept_structure(
+        concept,
+        default_title="AI Concept Analysis",
+        source_text=combined,
+    )
     concept["extracted_raw_text"] = combined
     return {
         "analysis": concept,
@@ -892,18 +981,19 @@ async def summarize_pages(
         ],
         provider=provider,
         json_mode=True,
+        response_schema=_CONCEPT_RESPONSE_SCHEMA,
         groq_key=groq_key,
         gemini_key=gemini_key,
         ollama_url=ollama_url,
         ollama_model=ollama_model,
-        max_tokens=3200,
+        max_tokens=3600,
     )
     concept = _extract_json_object(res["content"])
-    concept.setdefault("title", "Document Summary")
-    concept.setdefault("overview", "")
-    concept.setdefault("sections", [])
-    concept.setdefault("tables", [])
-    concept.setdefault("takeaways", [])
+    concept = _ensure_non_empty_concept_structure(
+        concept,
+        default_title="Document Summary",
+        source_text=synthesis_source,
+    )
     return {"analysis": concept, "provider": res["provider"], "model": res["model"], "pages": pages}
 
 
@@ -1128,7 +1218,7 @@ def _isolate_diagram_png(
     source_img: Image.Image,
     box_2d: list[Any],
     *,
-    max_width: int = 760,
+    max_width: int = 580,
     ink_rgb: tuple[int, int, int] = (20, 44, 102),
 ) -> str | None:
     """Crop a detected figure via normalized [ymin, xmin, ymax, xmax] and strip lined paper into transparent PNG."""
@@ -1148,11 +1238,11 @@ def _isolate_diagram_png(
     if (ymax - ymin) > 940 and (xmax - xmin) > 940:
         return None
 
-    # Pad slightly so edge circuit labels (Vin, Vout, +Vcc) are never clipped
-    xmin_p = max(0.0, xmin - 35.0)
-    xmax_p = min(1000.0, xmax + 35.0)
-    ymin_p = max(0.0, ymin - 25.0)
-    ymax_p = min(1000.0, ymax + 25.0)
+    # Pad tightly vertically so adjacent text lines aren't captured while horizontal edge labels stay intact
+    xmin_p = max(0.0, xmin - 28.0)
+    xmax_p = min(1000.0, xmax + 28.0)
+    ymin_p = max(0.0, ymin - 12.0)
+    ymax_p = min(1000.0, ymax + 12.0)
 
     rgb = ImageOps.exif_transpose(source_img).convert("RGB")
     w, h = rgb.size
@@ -1196,8 +1286,10 @@ def _isolate_diagram_png(
         scale = max_width / float(ink.width)
         ink = ink.resize((max_width, max(1, int(ink.height * scale))), Image.Resampling.LANCZOS)
 
+    # Quantize monochrome anti-aliased RGBA ink into 16 palette entries (shrinks PNG ~85% while keeping sharp edges)
+    ink_q = ink.quantize(colors=16, method=Image.Quantize.FASTOCTREE)
     buf = io.BytesIO()
-    ink.save(buf, format="PNG", optimize=True)
+    ink_q.save(buf, format="PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -1224,7 +1316,7 @@ async def transcribe_notebook_structured(
         allow_ollama_auto=True,
     )
     primary_prov = candidates[0][0]
-    preferred_gemini = "gemini-3-flash-preview" if primary_prov == "gemini" else None
+    preferred_gemini = GEMINI_MODELS[0] if primary_prov == "gemini" else None
 
     # Collect target source items (lightweight 115 DPI Vision payloads; high-res kept lazy on disk for diagram crops)
     work_items: list[dict[str, Any]] = []
@@ -1353,13 +1445,16 @@ CRITICAL RULES:
                     temperature=0.1,
                     max_tokens=4096,
                 )
-                parsed = _extract_json_object(res["content"])
-            except ValueError as jexc:
+                cand_parsed = _extract_json_object(res["content"])
+                if not isinstance(cand_parsed.get("blocks"), list) or not cand_parsed["blocks"]:
+                    raise ValueError("AI returned empty blocks array.")
+                parsed = cand_parsed
+            except Exception as jexc:
                 last_json_err = str(jexc)
 
             # Attempt 2: Retry with alternate fast Gemini model / Groq if JSON still failed
             if parsed is None:
-                alt_gemini = "gemini-3.1-flash-lite" if preferred_gemini == "gemini-3-flash-preview" else "gemini-3-flash-preview"
+                alt_gemini = GEMINI_MODELS[1] if len(GEMINI_MODELS) > 1 and primary_prov == "gemini" else None
                 try:
                     res = await call_ai_completion(
                         vision_msg,
@@ -1375,7 +1470,10 @@ CRITICAL RULES:
                         temperature=0.05,
                         max_tokens=4096,
                     )
-                    parsed = _extract_json_object(res["content"])
+                    cand_parsed = _extract_json_object(res["content"])
+                    if not isinstance(cand_parsed.get("blocks"), list) or not cand_parsed["blocks"]:
+                        raise ValueError("AI returned empty blocks array on retry.")
+                    parsed = cand_parsed
                 except Exception as jexc2:
                     last_json_err = str(jexc2)
 
@@ -1498,8 +1596,9 @@ CRITICAL RULES:
             pages_for_chat.append({"page": it["page"], "source": it["source"], "text": it["raw_text"], "is_vision": False})
             continue
 
-        if not doc_title and outcome["document_title"]:
-            doc_title = outcome["document_title"]
+        cand_title = (outcome["document_title"] or "").strip()
+        if not doc_title and len(cand_title) >= 4 and not cand_title.isdigit():
+            doc_title = cand_title
         if not subject_area and outcome["subject_area"]:
             subject_area = outcome["subject_area"]
         if outcome["provider"] != "pymupdf":

@@ -362,8 +362,22 @@ export async function postFormJson(endpoint, formData, { timeoutMs = 280000, onP
   } finally {
     clearTimeout(timer);
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+  const rawText = await res.text();
+  let data = null;
+  if (rawText && rawText.trim()) {
+    try {
+      data = JSON.parse(rawText);
+    } catch (_) {
+      if (!res.ok) {
+        throw new Error(`Request failed (${res.status}): ${rawText.slice(0, 180)}`);
+      }
+      throw new Error("Server returned an incomplete or non-JSON response. Please retry with fewer pages or check your connection.");
+    }
+  }
+  if (!res.ok) throw new Error(data?.detail || `Request failed (${res.status})`);
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("Server returned an empty or unexpected JSON payload.");
+  }
   return data;
 }
 
@@ -413,7 +427,11 @@ export async function postAiAnalyze(formData, { onProgress = null, groqKey = "",
 }
 
 export async function postAiExport({ analysis, format, filenameStem, paperStyle = null }) {
-  const payload = { analysis, format, filename_stem: filenameStem };
+  const compactAnalysis = analysis && typeof analysis === "object" ? { ...analysis } : analysis;
+  if (compactAnalysis && (compactAnalysis.notebook_pages?.length || compactAnalysis.sections?.length)) {
+    delete compactAnalysis.extracted_raw_text;
+  }
+  const payload = { analysis: compactAnalysis, format, filename_stem: filenameStem };
   if (paperStyle) payload.paper_style = paperStyle;
   const res = await fetch("/api/ai/export", {
     method: "POST",

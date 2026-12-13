@@ -10,8 +10,8 @@ import {
   saveAiSettings,
   showToast,
   triggerBlobDownload,
-} from "../api.js";
-import { renderToolIcon } from "../icons.js";
+} from "../api.js?v=20261213f";
+import { renderToolIcon } from "../icons.js?v=20261213f";
 
 const FORMAT_BUTTONS = [
   { fmt: "pdf", label: "PDF (.pdf)" },
@@ -427,8 +427,24 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
       .replace(/\^([-+\u2212]?[A-Za-z0-9]{1,4})\b/g, "<sup>$1</sup>");
   }
 
+  function hasExportableAnalysis(a) {
+    if (!a || typeof a !== "object") return false;
+    return Boolean(
+      (a.notebook_pages || []).some((pg) => (pg?.blocks || []).length > 0) ||
+      (a.sections || []).length > 0 ||
+      (a.questions || []).length > 0 ||
+      (a.tables || []).length > 0 ||
+      (a.takeaways || []).length > 0 ||
+      String(a.overview || "").trim() ||
+      String(a.extracted_raw_text || "").trim()
+    );
+  }
+
   async function runExportFormat(fmt, triggerBtn = null) {
-    if (!currentAnalysis) return;
+    if (!hasExportableAnalysis(currentAnalysis)) {
+      showToast("No structured analysis content to export. Please run AI analysis first.", "error");
+      return;
+    }
     const orig = triggerBtn?.textContent;
     if (triggerBtn) {
       triggerBtn.disabled = true;
@@ -682,6 +698,9 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
           ollamaUrl: settings.ollamaUrl,
           ollamaModel: settings.ollamaModel,
         });
+        if (!hasExportableAnalysis(resp?.analysis)) {
+          throw new Error("AI analysis returned empty content. Please retry with fewer pages or switch AI Engine.");
+        }
         cachedPages = resp.pages || null;
         renderStructuredOutput(resp);
 

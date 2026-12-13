@@ -1089,6 +1089,26 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             )
             self.assertEqual(r_nb_pptx.status_code, 200, r_nb_pptx.text)
 
+            # Verify <think> tags and empty sections recovery produce usable concept output
+            thought_json = '<think>{"draft": true}</think> {"title": "", "sections": []}'
+            parsed_thought = _extract_json_object(thought_json)
+            self.assertEqual(parsed_thought["title"], "")
+            from backend.app.services.ai_engine import _ensure_non_empty_concept_structure
+            recovered = _ensure_non_empty_concept_structure(
+                parsed_thought,
+                default_title="AI Concept Analysis",
+                source_text="### Page 1\nCollector-to-base bias formula V_CE = V_CC - I_C R_C",
+            )
+            self.assertEqual(recovered["title"], "AI Concept Analysis")
+            self.assertEqual(len(recovered["sections"]), 1)
+
+            # Verify empty analysis payload is rejected cleanly instead of exporting a blank 'AI Document Analysis' PDF
+            r_empty_exp = self.client.post(
+                "/api/ai/export",
+                json={"analysis": {}, "format": "pdf", "filename_stem": "empty_doc"},
+            )
+            self.assertEqual(r_empty_exp.status_code, 400, r_empty_exp.text)
+
             # Verify Attempt 3 plain-text fallback recovers when all JSON attempts emit unparseable text
             r_nb_fb = self.client.post(
                 "/api/ai/analyze",

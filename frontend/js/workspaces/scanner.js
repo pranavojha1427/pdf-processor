@@ -1,5 +1,5 @@
-import { escapeHtml, postFormForDownload, renderResultBox, showToast } from "../api.js";
-import { renderToolIcon } from "../icons.js";
+import { escapeHtml, postFormForDownload, renderResultBox, showToast } from "../api.js?v=20261213f";
+import { renderToolIcon } from "../icons.js?v=20261213f";
 
 export function renderScannerWorkspace(root, tool, _caps, navigate) {
   const state = {

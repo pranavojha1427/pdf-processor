@@ -14,8 +14,8 @@ import {
   searchPreviewSession,
   showToast,
   triggerBlobDownload,
-} from "../api.js";
-import { renderToolIcon } from "../icons.js";
+} from "../api.js?v=20261213f";
+import { renderToolIcon } from "../icons.js?v=20261213f";
 
 const PII_REGEX_PRESETS = {
   email: "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
