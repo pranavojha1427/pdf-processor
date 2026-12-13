@@ -633,7 +633,7 @@ export const TOOL_COLUMNS = [
           {
             slug: "ai-concept-converter",
             name: "Image / Concept AI",
-            desc: "Read handwritten notes, images, or scans via Groq/Gemini/Ollama Vision, analyze concepts, and export to PDF, Word, PPT, PDF/A, or Excel.",
+            desc: "Convert handwritten notes, circuit sketches & scans into clean selectable Digital Notebook PDFs with isolated diagrams, Word, PPT, or PDF/A.",
             workspace: "ai",
             mode: "concept",
             accept: ".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff",

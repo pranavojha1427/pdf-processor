@@ -57,12 +57,13 @@ async def ai_analyze_endpoint(
     cached_pages_json: str | None = Form(default=None),
     force_vision: bool = Form(default=False),
     page_range: str = Form(default=""),
+    paper_style: str = Form(default="ruled"),
     x_groq_key: str | None = Header(default=None),
     x_gemini_key: str | None = Header(default=None),
     x_ollama_url: str | None = Header(default=None),
     x_ollama_model: str | None = Header(default=None),
 ):
-    """Run AI Vision/Text analysis, Q&A, summary, translation, or quiz generation."""
+    """Run AI Vision/Text analysis, Digital Notebook transcription, Q&A, summary, translation, or quiz generation."""
     try:
         # Verify keys / provider readiness up front before scanning large PDFs or images
         candidates = ai_engine.resolve_ai_candidates(
@@ -72,6 +73,32 @@ async def ai_analyze_endpoint(
             ollama_url=x_ollama_url,
             allow_ollama_auto=True,
         )
+
+        primary_prov = candidates[0][0]
+        if task == "notebook":
+            if not files:
+                raise ValueError("Please upload at least one PDF or image file.")
+            job_dir = make_job_dir("ai_nb")
+            saved = [
+                await save_upload(f, job_dir, f"{i:03d}_{f.filename or 'input.pdf'}")
+                for i, f in enumerate(files)
+            ]
+            vision_cap = 24 if primary_prov == "gemini" else (12 if primary_prov == "ollama" else 8)
+            nb_res = await ai_engine.transcribe_notebook_structured(
+                saved,
+                instructions=instructions,
+                provider=provider,
+                groq_key=x_groq_key,
+                gemini_key=x_gemini_key,
+                ollama_url=x_ollama_url,
+                ollama_model=x_ollama_model,
+                max_vision_pages=vision_cap,
+                force_vision=force_vision,
+                page_range=page_range,
+                paper_style=paper_style,
+            )
+            nb_res["markdown"] = ai_export.format_analysis_markdown(nb_res["analysis"])
+            return nb_res
 
         pages: list[dict[str, Any]]
         vision_pages_processed = 0
@@ -88,7 +115,6 @@ async def ai_analyze_endpoint(
                 for i, f in enumerate(files)
             ]
             is_concept_task = task in ("concept", "assistant")
-            primary_prov = candidates[0][0]
             vision_cap = (24 if is_concept_task else 16) if primary_prov == "gemini" else (10 if is_concept_task else 8)
             extracted = await ai_engine.extract_pages_hybrid(
                 saved,
@@ -152,11 +178,13 @@ async def ai_analyze_endpoint(
 
 @router.post("/export")
 def ai_export_endpoint(payload: dict[str, Any] = Body(...)):
-    """Export an analyzed concept JSON into PDF, PDF/A, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), or MD/TXT."""
+    """Export an analyzed concept/notebook JSON into PDF, PDF/A, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), or MD/TXT."""
     try:
         analysis = payload.get("analysis")
         if not isinstance(analysis, dict):
             raise ValueError("Missing structured analysis data to export.")
+        if payload.get("paper_style"):
+            analysis = {**analysis, "paper_style": payload["paper_style"]}
         fmt = str(payload.get("format") or "pdf").strip().lower().lstrip(".")
         stem = str(payload.get("filename_stem") or analysis.get("title") or "ai_document")
         safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem).strip("_")[:80] or "ai_document"

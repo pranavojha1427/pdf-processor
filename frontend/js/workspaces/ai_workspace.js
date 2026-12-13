@@ -76,12 +76,13 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
       </div>
     `;
 
+    const isPdfDefault = mode === "concept";
     const exportFormatSelect = `
       <div class="form-field">
         <label class="form-label" for="ai-target-fmt">Convert Output Format</label>
         <select class="select" id="ai-target-fmt">
-          <option value="pdf">Formatted PDF (.pdf)</option>
-          <option value="docx" selected>Editable Word (.docx)</option>
+          <option value="pdf" ${isPdfDefault ? "selected" : ""}>Embedded-Text PDF (.pdf)</option>
+          <option value="docx" ${!isPdfDefault ? "selected" : ""}>Editable Word (.docx)</option>
           <option value="pptx">PowerPoint Deck (.pptx)</option>
           <option value="pdfa">Archival PDF/A (.pdf)</option>
           <option value="xlsx">Structured Excel (.xlsx)</option>
@@ -93,12 +94,26 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
     if (mode === "concept" || mode === "assistant") {
       return `
         ${provSelect}
+        <div class="form-field">
+          <label class="form-label" for="ai-task-mode">AI Output Mode</label>
+          <select class="select" id="ai-task-mode">
+            <option value="notebook" ${mode === "concept" ? "selected" : ""}>Digital Notebook (Full Page Text + Diagrams)</option>
+            <option value="concept" ${mode !== "concept" ? "selected" : ""}>Concept Breakdown (Summary &amp; Study Tables)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="ai-paper-style">PDF Paper Style</label>
+          <select class="select" id="ai-paper-style">
+            <option value="ruled" selected>Ruled Notebook Paper (Lines + Margin)</option>
+            <option value="clean">Clean White Academic Paper</option>
+          </select>
+        </div>
         ${exportFormatSelect}
         <div class="form-field">
           <label class="form-label" for="ai-instructions">Instructions / Focus (optional)</label>
           <textarea class="textarea" id="ai-instructions" placeholder="${
             mode === "concept"
-              ? "e.g. Explain step-by-step concepts, simplify formulas, and build study tables..."
+              ? "e.g. Preserve every derivation step, clarify unclear abbreviations, or keep original notation..."
               : "e.g. Extract key decisions, summarize into executive slides, or rewrite clearly..."
           }"></textarea>
         </div>
@@ -112,7 +127,7 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
             : `<label class="checkbox-row"><input type="checkbox" id="ai-force-vision" /><span>Include page Vision analysis for diagrams/scans</span></label>`
         }
         <button type="button" class="btn btn-primary btn-full" id="ai-run-btn">
-          ${mode === "concept" ? "Analyze Concept & Convert" : "Run AI Assistant"}
+          ${mode === "concept" ? "Transcribe &amp; Build PDF" : "Run AI Assistant"}
         </button>
       `;
     }
@@ -349,6 +364,11 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
     settings = saveAiSettings({ ...settings, provider: provSelectEl.value });
   });
 
+  sidebar.querySelector("#ai-paper-style")?.addEventListener("change", (ev) => {
+    const isRuled = ev.target.value !== "clean";
+    outputHost.querySelectorAll(".ai-nb-page").forEach((el) => el.classList.toggle("ai-nb-ruled", isRuled));
+  });
+
   function renderQueue() {
     if (!files.length) {
       queueHost.innerHTML = "";
@@ -397,6 +417,16 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
     addFiles(e.dataTransfer.files);
   });
 
+  function formatMathHtml(raw) {
+    return escapeHtml(String(raw || ""))
+      .replaceAll("=&gt;", "&rArr;")
+      .replaceAll("-&gt;", "&rarr;")
+      .replace(/([A-Za-z0-9\u0391-\u03C9])_\{([^}]{1,12})\}/g, "$1<sub>$2</sub>")
+      .replace(/([A-Za-z\u0391-\u03C9])_([A-Za-z0-9,]{1,4})\b/g, "$1<sub>$2</sub>")
+      .replace(/\^\{([^}]{1,12})\}/g, "<sup>$1</sup>")
+      .replace(/\^([-+]?[A-Za-z0-9]{1,4})\b/g, "<sup>$1</sup>");
+  }
+
   async function runExportFormat(fmt, triggerBtn = null) {
     if (!currentAnalysis) return;
     const orig = triggerBtn?.textContent;
@@ -406,7 +436,8 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
     }
     try {
       const stem = (files[0]?.name || currentAnalysis.title || "ai_concept").replace(/\.[^.]+$/, "");
-      const res = await postAiExport({ analysis: currentAnalysis, format: fmt, filenameStem: stem });
+      const paperStyle = sidebar.querySelector("#ai-paper-style")?.value || currentAnalysis.paper_style || "ruled";
+      const res = await postAiExport({ analysis: currentAnalysis, format: fmt, filenameStem: stem, paperStyle });
       renderResultBox(exportResultHost, res, (slug) => navigate(`#/tool/${slug}`));
       triggerBlobDownload(res.blob, res.filename);
       showToast(`Exported ${res.filename}`, "success");
@@ -424,6 +455,8 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
     const a = resp.analysis || {};
     currentAnalysis = a;
     const questions = a.questions || [];
+    const nbPages = a.notebook_pages || [];
+    const paperStyle = sidebar.querySelector("#ai-paper-style")?.value || a.paper_style || "ruled";
 
     const exportBarHtml = `
       <div class="ai-export-bar">
@@ -437,7 +470,48 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
     `;
 
     let bodyHtml = "";
-    if (questions.length) {
+    if (nbPages.length) {
+      bodyHtml = `
+        <div class="ai-nb-list">
+          ${nbPages
+            .map((pg, idx) => {
+              const blksHtml = (pg.blocks || [])
+                .map((b) => {
+                  const bt = b.type || "text";
+                  if (bt === "diagram" && b.image_data_url) {
+                    return `<div class="ai-nb-diag"><img src="${b.image_data_url}" alt="${escapeHtml(b.caption || "Diagram")}" /></div>`;
+                  }
+                  if (bt === "table" && (b.headers || []).length) {
+                    return `
+                      <div class="ai-table-wrap" style="margin:6px 0;">
+                        <table class="ai-nb-table">
+                          <thead><tr>${b.headers.map((h) => `<th>${formatMathHtml(h)}</th>`).join("")}</tr></thead>
+                          <tbody>${(b.rows || []).map((r) => `<tr>${b.headers.map((_, i) => `<td>${formatMathHtml(r[i] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody>
+                        </table>
+                      </div>`;
+                  }
+                  const txt = b.text || "";
+                  if (!txt) return "";
+                  if (bt === "heading") return `<div class="ai-nb-q">${formatMathHtml(txt)}</div>`;
+                  if (bt === "label") return `<div class="ai-nb-ans">${formatMathHtml(txt)}</div>`;
+                  if (bt === "bullet") return `<div class="ai-nb-bullet">${formatMathHtml(txt)}</div>`;
+                  if (bt === "note") return `<div class="ai-nb-note">${formatMathHtml(txt)}</div>`;
+                  return `<div class="ai-nb-line">${formatMathHtml(txt)}</div>`;
+                })
+                .join("");
+              return `
+                <div class="ai-nb-page ${paperStyle === "clean" ? "" : "ai-nb-ruled"}">
+                  <div class="ai-nb-head">
+                    <span>${escapeHtml(a.title || "Digital Notebook")}</span>
+                    <span>Page ${pg.page || idx + 1}</span>
+                  </div>
+                  <div class="ai-nb-body">${blksHtml}</div>
+                </div>`;
+            })
+            .join("")}
+        </div>
+      `;
+    } else if (questions.length) {
       bodyHtml = `
         <div style="display:flex;justify-content:space-between;align-items:center;margin:10px 0;">
           <span style="font-size:13px;color:var(--text-muted);">${questions.length} generated items</span>
@@ -569,7 +643,10 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
       try {
         const fd = new FormData();
         files.forEach((f) => fd.append("files", f));
-        fd.append("task", mode);
+        const selectedTaskMode = sidebar.querySelector("#ai-task-mode")?.value || mode;
+        const selectedPaperStyle = sidebar.querySelector("#ai-paper-style")?.value || "ruled";
+        fd.append("task", selectedTaskMode);
+        fd.append("paper_style", selectedPaperStyle);
         fd.append("provider", provSelectEl.value);
 
         const instrEl = sidebar.querySelector("#ai-instructions");

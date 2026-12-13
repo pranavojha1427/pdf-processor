@@ -893,19 +893,38 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
                 )
             return httpx.Response(404, request=req, json={"error": "not found"})
 
+        notebook_json = {
+            "document_title": "ECE 2101 / Analog Circuits",
+            "subject_area": "Analog Circuits",
+            "blocks": [
+                {"type": "heading", "text": "1. (c) Collector-to-base bias circuit (β = 50, V_CC = 10V)"},
+                {"type": "label", "text": "Answer:"},
+                {"type": "diagram", "box_2d": [150, 120, 480, 880], "caption": "Collector-to-base bias circuit"},
+                {"type": "math", "text": "I_B = 4.67 × 10^-5 A = 46.5 μA, R_C = 2 kΩ"},
+                {"type": "bullet", "text": "(i) Q-point stability factor S = 25.5"},
+            ],
+        }
+
         async def fake_post(self_client, url, headers=None, json=None, **kwargs):
             req = httpx.Request("POST", url)
             if "generativelanguage.googleapis.com" in url:
                 contents = (json or {}).get("contents", [])
+                prompt_txt = " ".join(
+                    str(p.get("text") or "")
+                    for c in contents
+                    if isinstance(c.get("parts"), list)
+                    for p in c["parts"]
+                )
                 has_img = any(
                     isinstance(c.get("parts"), list) and any("inlineData" in p for p in c["parts"])
                     for c in contents
                 )
-                body_text = (
-                    "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt"
-                    if has_img
-                    else __import__("json").dumps(concept_json)
-                )
+                if "box_2d" in prompt_txt:
+                    body_text = __import__("json").dumps(notebook_json)
+                elif has_img:
+                    body_text = "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt"
+                else:
+                    body_text = __import__("json").dumps(concept_json)
                 return httpx.Response(
                     200,
                     request=req,
@@ -914,15 +933,21 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
 
             model = (json or {}).get("model", "")
             msgs = (json or {}).get("messages", [])
+            prompt_txt = " ".join(
+                str(p.get("text") or "") if isinstance(p, dict) else ""
+                for m in msgs
+                for p in (m.get("content") if isinstance(m.get("content"), list) else [{"text": m.get("content", "")}])
+            )
             has_img = any(
                 isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
                 for m in msgs
             )
-            body_text = (
-                "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt"
-                if has_img
-                else __import__("json").dumps(concept_json)
-            )
+            if "box_2d" in prompt_txt:
+                body_text = __import__("json").dumps(notebook_json)
+            elif has_img:
+                body_text = "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt"
+            else:
+                body_text = __import__("json").dumps(concept_json)
             return httpx.Response(200, request=req, json={"model": model, "choices": [{"message": {"content": body_text}}]})
 
         with patch("httpx.AsyncClient.get", new=fake_get), patch("httpx.AsyncClient.post", new=fake_post):
@@ -990,6 +1015,56 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             )
             self.assertIn("### Page 1", collapsed)
             self.assertIn("### Page 23", collapsed)
+
+            # Test Digital Notebook reconstruction (box_2d diagram ink isolation -> Ruled PDF + DOCX with inline diagram)
+            diag_doc = pymupdf.open()
+            dp = diag_doc.new_page(width=600, height=800)
+            dp.draw_rect(pymupdf.Rect(140, 180, 440, 340), color=(0.08, 0.16, 0.42), width=3)
+            dp.insert_text((210, 265), "Circuit RC RB", fontsize=18, color=(0.08, 0.16, 0.42))
+            diag_pdf = diag_doc.tobytes()
+            diag_doc.close()
+
+            r_nb = self.client.post(
+                "/api/ai/analyze",
+                files=[("files", ("analog_scan.pdf", diag_pdf, "application/pdf"))],
+                data={"task": "notebook", "provider": "gemini", "force_vision": "true", "paper_style": "ruled"},
+                headers={"X-Gemini-Key": "AQ.mock_valid"},
+            )
+            self.assertEqual(r_nb.status_code, 200, r_nb.text)
+            nb_payload = r_nb.json()
+            nb_analysis = nb_payload["analysis"]
+            self.assertEqual(nb_analysis["mode"], "notebook")
+            nb_blocks = nb_analysis["notebook_pages"][0]["blocks"]
+            diag_blk = next((b for b in nb_blocks if b["type"] == "diagram"), None)
+            self.assertIsNotNone(diag_blk)
+            self.assertTrue(diag_blk["image_data_url"].startswith("data:image/png;base64,"))
+
+            r_nb_pdf = self.client.post(
+                "/api/ai/export",
+                json={"analysis": nb_analysis, "format": "pdf", "filename_stem": "analog_digital_notebook"},
+            )
+            self.assertEqual(r_nb_pdf.status_code, 200, r_nb_pdf.text)
+            with pymupdf.open(stream=r_nb_pdf.content, filetype="pdf") as d:
+                self.assertGreater(len(d), 0)
+                txt = d[0].get_text()
+                self.assertIn("ECE 2101", txt)
+                self.assertIn("46.5 μA", txt)
+                self.assertGreater(len(d[0].get_images()), 0)
+
+            r_nb_docx = self.client.post(
+                "/api/ai/export",
+                json={"analysis": nb_analysis, "format": "docx", "filename_stem": "analog_digital_notebook"},
+            )
+            self.assertEqual(r_nb_docx.status_code, 200, r_nb_docx.text)
+            with zipfile.ZipFile(io.BytesIO(r_nb_docx.content)) as zf:
+                self.assertIn("word/media/diag_1.png", zf.namelist())
+                self.assertIn("46.5 μA", zf.read("word/document.xml").decode("utf-8"))
+
+            r_nb_pptx = self.client.post(
+                "/api/ai/export",
+                json={"analysis": nb_analysis, "format": "pptx", "filename_stem": "analog_digital_notebook"},
+            )
+            self.assertEqual(r_nb_pptx.status_code, 200, r_nb_pptx.text)
 
         # 3. Export structured analysis cleanly to ALL target formats: PDF, DOCX, PPTX, PDF/A, XLSX, MD
         for fmt in ("pdf", "docx", "pptx", "pdfa", "xlsx", "md"):

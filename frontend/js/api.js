@@ -412,11 +412,13 @@ export async function postAiAnalyze(formData, { onProgress = null, groqKey = "",
   return postFormJson("/api/ai/analyze", formData, { onProgress, extraHeaders });
 }
 
-export async function postAiExport({ analysis, format, filenameStem }) {
+export async function postAiExport({ analysis, format, filenameStem, paperStyle = null }) {
+  const payload = { analysis, format, filename_stem: filenameStem };
+  if (paperStyle) payload.paper_style = paperStyle;
   const res = await fetch("/api/ai/export", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ analysis, format, filename_stem: filenameStem }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

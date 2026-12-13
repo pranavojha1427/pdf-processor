@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 import pymupdf
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from .organize import parse_page_ranges
 
@@ -934,3 +934,382 @@ async def chat_with_pages(
         max_tokens=2000,
     )
     return {"answer": res["content"].strip(), "provider": res["provider"], "model": res["model"]}
+
+
+def _isolate_diagram_png(
+    source_img: Image.Image,
+    box_2d: list[Any],
+    *,
+    max_width: int = 760,
+    ink_rgb: tuple[int, int, int] = (20, 44, 102),
+) -> str | None:
+    """Crop a detected figure via normalized [ymin, xmin, ymax, xmax] and strip lined paper into transparent PNG."""
+    if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+        return None
+    try:
+        ymin, xmin, ymax, xmax = [float(v) for v in box_2d]
+    except (TypeError, ValueError):
+        return None
+
+    ymin = max(0.0, min(1000.0, ymin))
+    xmin = max(0.0, min(1000.0, xmin))
+    ymax = max(0.0, min(1000.0, ymax))
+    xmax = max(0.0, min(1000.0, xmax))
+    if (ymax - ymin) < 35 or (xmax - xmin) < 35:
+        return None
+    if (ymax - ymin) > 940 and (xmax - xmin) > 940:
+        return None
+
+    # Pad slightly so edge circuit labels (Vin, Vout, +Vcc) are never clipped
+    xmin_p = max(0.0, xmin - 35.0)
+    xmax_p = min(1000.0, xmax + 35.0)
+    ymin_p = max(0.0, ymin - 25.0)
+    ymax_p = min(1000.0, ymax + 25.0)
+
+    rgb = ImageOps.exif_transpose(source_img).convert("RGB")
+    w, h = rgb.size
+    left = int(xmin_p * w / 1000.0)
+    top = int(ymin_p * h / 1000.0)
+    right = int(xmax_p * w / 1000.0)
+    bottom = int(ymax_p * h / 1000.0)
+    if (right - left) < 24 or (bottom - top) < 24:
+        return None
+
+    crop = rgb.crop((left, top, right, bottom))
+    cw, ch = crop.size
+    sm_w, sm_h = max(4, cw // 14), max(4, ch // 14)
+    bg = (
+        crop.resize((sm_w, sm_h), Image.Resampling.BILINEAR)
+        .filter(ImageFilter.GaussianBlur(2))
+        .resize((cw, ch), Image.Resampling.BICUBIC)
+    )
+    diff = ImageChops.subtract(bg.convert("L"), crop.convert("L"))
+    _lo_val, hi_val = diff.getextrema()
+    if hi_val < 36:
+        return None
+
+    thresh = max(28, min(42, int(hi_val * 0.18)))
+    gain = 255.0 / max(36.0, float(hi_val) * 0.45 - thresh)
+    lut = [0 if v < thresh else min(255, int((v - thresh) * gain)) for v in range(256)]
+    alpha = diff.point(lut)
+    bbox = alpha.getbbox()
+    if not bbox or (bbox[2] - bbox[0]) < 20 or (bbox[3] - bbox[1]) < 20:
+        return None
+
+    t_left = max(0, bbox[0] - 6)
+    t_top = max(0, bbox[1] - 6)
+    t_right = min(cw, bbox[2] + 6)
+    t_bottom = min(ch, bbox[3] + 6)
+    alpha = alpha.crop((t_left, t_top, t_right, t_bottom))
+
+    ink = Image.new("RGBA", alpha.size, (*ink_rgb, 255))
+    ink.putalpha(alpha)
+    if ink.width > max_width:
+        scale = max_width / float(ink.width)
+        ink = ink.resize((max_width, max(1, int(ink.height * scale))), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    ink.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+async def transcribe_notebook_structured(
+    paths: list[Path],
+    *,
+    instructions: str = "",
+    provider: str = "auto",
+    groq_key: str | None = None,
+    gemini_key: str | None = None,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
+    max_vision_pages: int = 24,
+    force_vision: bool = True,
+    page_range: str | None = None,
+    paper_style: str = "ruled",
+) -> dict[str, Any]:
+    """Perform faithful page-by-page transcription + cleaned inline diagram extraction into Digital Notebook format."""
+    candidates = resolve_ai_candidates(
+        provider,
+        groq_key=groq_key,
+        gemini_key=gemini_key,
+        ollama_url=ollama_url,
+        allow_ollama_auto=True,
+    )
+    primary_prov = candidates[0][0]
+    preferred_gemini = "gemini-3-flash-preview" if primary_prov == "gemini" else None
+
+    # Collect target source items (lightweight 115 DPI Vision payloads; high-res kept lazy on disk for diagram crops)
+    work_items: list[dict[str, Any]] = []
+    total_source_pages = 0
+
+    for path in paths:
+        ext = path.suffix.lower()
+        if ext in _IMAGE_EXTS:
+            total_source_pages += 1
+            if len(work_items) < max_vision_pages:
+                with Image.open(path) as im:
+                    pno = len(work_items) + 1
+                    work_items.append({
+                        "page": pno,
+                        "source": path.name,
+                        "kind": "image",
+                        "path": path,
+                        "raw_text": "",
+                        "data_url": _encode_pil_for_vision(im, max_edge=1240, quality=82),
+                    })
+        elif ext == ".pdf":
+            with pymupdf.open(path) as doc:
+                if doc.needs_pass:
+                    raise ValueError(f"PDF '{path.name}' is password-protected. Unlock it first.")
+                total_source_pages += len(doc)
+                target_indices = list(dict.fromkeys(parse_page_ranges(page_range, len(doc))))
+                dense = len(target_indices) > 2
+                v_dpi = 115 if dense else 135
+                v_edge = 1120 if dense else 1280
+                v_q = 80 if dense else 84
+                for idx in target_indices:
+                    if len(work_items) >= max_vision_pages:
+                        break
+                    page = doc[idx]
+                    raw_txt = (page.get_text("text") or "").strip()
+                    pno = idx + 1 if len(paths) == 1 else len(work_items) + 1
+                    has_visuals = force_vision or len(raw_txt) < 60 or bool(page.get_images()) or len(page.get_drawings()) > 4
+                    data_url = None
+                    if has_visuals:
+                        pix = page.get_pixmap(dpi=v_dpi, alpha=False)
+                        with Image.frombytes("RGB", [pix.width, pix.height], pix.samples) as im:
+                            data_url = _encode_pil_for_vision(im, max_edge=v_edge, quality=v_q)
+                    work_items.append({
+                        "page": pno,
+                        "source": path.name,
+                        "kind": "pdf",
+                        "path": path,
+                        "pdf_idx": idx,
+                        "raw_text": raw_txt,
+                        "data_url": data_url,
+                    })
+        else:
+            raise ValueError(f"Unsupported file type '{ext}'. Upload PDF or image files (JPG/PNG/WebP).")
+
+    if not work_items:
+        raise ValueError("No readable pages or images found.")
+
+    focus_extra = f"\nUser focus note: {instructions.strip()}" if instructions.strip() else ""
+    max_concurrency = 6 if primary_prov == "gemini" else 1
+    sem = asyncio.Semaphore(max_concurrency)
+
+    async def _transcribe_one(item: dict[str, Any]) -> dict[str, Any]:
+        pno = item["page"]
+        if not item.get("data_url"):
+            lines = [ln.strip() for ln in item["raw_text"].splitlines() if ln.strip()]
+            blocks = [{"type": "text", "text": ln} for ln in lines]
+            return {
+                "page": pno,
+                "source": item["source"],
+                "document_title": "",
+                "blocks": blocks,
+                "provider": "pymupdf",
+                "model": "text-layer",
+                "raw_text": item["raw_text"],
+            }
+
+        prompt = f"""Transcribe THIS single page (Page {pno}) completely, faithfully, and in exact top-to-bottom reading order into structured digital notebook blocks, PLUS detect bounding boxes for any drawn diagrams, circuits, graphs, or waveforms.
+Return ONE strict JSON object:
+{{
+  "document_title": "Course code / header / topic name if visible on page, else empty string",
+  "subject_area": "Short subject label e.g. Analog Circuits, Physics, Mathematics",
+  "blocks": [
+    {{"type": "heading", "text": "Question number/title or major section heading verbatim"}},
+    {{"type": "label", "text": "e.g. Answer: or Proof: or Derivation:"}},
+    {{"type": "diagram", "box_2d": [ymin, xmin, ymax, xmax], "caption": "Short figure description"}},
+    {{"type": "text", "text": "Paragraph, definition, explanation, or subpoint"}},
+    {{"type": "math", "text": "Formula, equation step, or numerical substitution line using clean Unicode (α β γ Δ θ φ ω Ω μ π √ ≈ ≃ ≤ ≥ ≠ ± × ÷ · → ⇒ ∴ ∵ ∫ ∂ ∠ ° ∞ −) and _ / ^ for sub/superscripts like I_B, V_CC, R_C, 10^-5"}},
+    {{"type": "bullet", "text": "(i) Bullet or numbered item"}},
+    {{"type": "table", "headers": ["Col 1", "Col 2"], "rows": [["Val 1", "Val 2"]]}}
+  ]
+}}
+CRITICAL RULES:
+1. Transcribe EVERY equation step, numerical calculation, question statement, and sentence completely — NEVER summarize or drop steps.
+2. Put math/equations cleanly as separate `"math"` blocks line-by-line (use Unicode `α β Ω μ π √ ≈ ∴ ⇒ − ° ≤ ≥` and `X_Y` / `X^Z`, not LaTeX `$...$`).
+3. For every hand-drawn circuit, schematic, waveform plot, graph, or block diagram, emit `{{"type": "diagram", "box_2d": [ymin, xmin, ymax, xmax], "caption": "..."}}` right where it belongs in reading order.
+4. `box_2d` MUST be 4 integers `[top, left, bottom, right]` in `0..1000` normalized page scale enclosing the complete drawing + its component/axis labels cleanly without capturing prose paragraphs.{focus_extra}"""
+
+        async with sem:
+            res = await call_ai_completion(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": item["data_url"]}},
+                        ],
+                    }
+                ],
+                provider=provider,
+                needs_vision=True,
+                json_mode=True,
+                groq_key=groq_key,
+                gemini_key=gemini_key,
+                ollama_url=ollama_url,
+                groq_model=None,
+                gemini_model=preferred_gemini,
+                ollama_model=ollama_model,
+                temperature=0.1,
+                max_tokens=3000,
+            )
+
+        parsed = _extract_json_object(res["content"])
+        raw_blocks = parsed.get("blocks") if isinstance(parsed.get("blocks"), list) else []
+
+        # Lazily crop diagrams from sharp high-res image only when this page actually has diagrams
+        diag_blocks = [b for b in raw_blocks if isinstance(b, dict) and b.get("type") == "diagram" and b.get("box_2d")]
+        hi_img: Image.Image | None = None
+        if diag_blocks:
+            try:
+                if item["kind"] == "image":
+                    hi_img = Image.open(item["path"]).convert("RGB")
+                else:
+                    with pymupdf.open(item["path"]) as pdf_doc:
+                        pix = pdf_doc[item["pdf_idx"]].get_pixmap(dpi=190, alpha=False)
+                        hi_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            except Exception:
+                hi_img = None
+
+        clean_blocks: list[dict[str, Any]] = []
+        plain_lines: list[str] = []
+        try:
+            for b in raw_blocks:
+                if not isinstance(b, dict):
+                    continue
+                btype = str(b.get("type") or "text").strip().lower()
+                if btype == "diagram":
+                    png_uri = _isolate_diagram_png(hi_img, b.get("box_2d")) if hi_img is not None else None
+                    if png_uri:
+                        cap = str(b.get("caption") or "").strip()
+                        clean_blocks.append({"type": "diagram", "image_data_url": png_uri, "caption": cap})
+                        if cap:
+                            plain_lines.append(f"[Diagram: {cap}]")
+                elif btype == "table":
+                    headers = [str(h).strip() for h in (b.get("headers") or []) if str(h).strip()]
+                    rows = [[str(c).strip() for c in r] for r in (b.get("rows") or []) if isinstance(r, list)]
+                    if headers:
+                        clean_blocks.append({"type": "table", "headers": headers, "rows": rows})
+                        plain_lines.append(" | ".join(headers))
+                else:
+                    txt = str(b.get("text") or "").strip()
+                    if txt:
+                        norm_type = btype if btype in ("heading", "label", "text", "math", "bullet", "note") else "text"
+                        clean_blocks.append({"type": norm_type, "text": txt})
+                        plain_lines.append(txt)
+        finally:
+            if hi_img is not None:
+                hi_img.close()
+
+        return {
+            "page": pno,
+            "source": item["source"],
+            "document_title": str(parsed.get("document_title") or "").strip(),
+            "subject_area": str(parsed.get("subject_area") or "").strip(),
+            "blocks": clean_blocks,
+            "provider": res["provider"],
+            "model": res["model"],
+            "raw_text": "\n".join(plain_lines).strip() or item["raw_text"],
+        }
+
+    # Execute pages concurrently while ensuring partial resilience if one call ever fails
+    tasks = [_transcribe_one(it) for it in work_items]
+    results_raw = await asyncio.gather(*tasks, return_exceptions=True)
+
+    notebook_pages: list[dict[str, Any]] = []
+    pages_for_chat: list[dict[str, Any]] = []
+    used_providers: list[str] = []
+    used_models: list[str] = []
+    doc_title = ""
+    subject_area = ""
+    sections_compat: list[dict[str, Any]] = []
+    tables_compat: list[dict[str, Any]] = []
+
+    for it, outcome in zip(work_items, results_raw):
+        if isinstance(outcome, Exception):
+            # If EVERY single page failed (e.g., bad API key or 403), propagate cleanly
+            err_msg = str(outcome)
+            if all(isinstance(r, Exception) for r in results_raw):
+                raise outcome
+            notebook_pages.append({
+                "page": it["page"],
+                "source": it["source"],
+                "blocks": [{"type": "note", "text": f"Page {it['page']} could not be transcribed cleanly ({err_msg})."}],
+            })
+            pages_for_chat.append({"page": it["page"], "source": it["source"], "text": it["raw_text"], "is_vision": False})
+            continue
+
+        if not doc_title and outcome["document_title"]:
+            doc_title = outcome["document_title"]
+        if not subject_area and outcome["subject_area"]:
+            subject_area = outcome["subject_area"]
+        if outcome["provider"] != "pymupdf":
+            used_providers.append(outcome["provider"])
+            used_models.append(outcome["model"])
+
+        notebook_pages.append({
+            "page": outcome["page"],
+            "source": outcome["source"],
+            "blocks": outcome["blocks"],
+        })
+        pages_for_chat.append({
+            "page": outcome["page"],
+            "source": outcome["source"],
+            "text": outcome["raw_text"],
+            "is_vision": bool(it.get("data_url")),
+        })
+
+        # Build compatibility sections for multi-format previews/Excel/PPT fallbacks
+        cur_sec: dict[str, Any] = {
+            "heading": f"Page {outcome['page']}",
+            "explanation": "",
+            "key_points": [],
+            "formulas": [],
+        }
+        exp_lines: list[str] = []
+        for blk in outcome["blocks"]:
+            bt = blk.get("type")
+            if bt == "heading":
+                cur_sec["heading"] = blk["text"]
+            elif bt in ("text", "note"):
+                exp_lines.append(blk["text"])
+            elif bt == "bullet":
+                cur_sec["key_points"].append(blk["text"])
+            elif bt == "math":
+                cur_sec["formulas"].append(blk["text"])
+            elif bt == "table":
+                tables_compat.append({"title": cur_sec["heading"], "headers": blk["headers"], "rows": blk["rows"]})
+        cur_sec["explanation"] = "\n".join(exp_lines)
+        sections_compat.append(cur_sec)
+
+    stem_title = Path(paths[0].name).stem.replace("_", " ").strip() if paths else "Digital Notebook"
+    resolved_title = doc_title or stem_title or "Digital Notebook"
+    resolved_prov = used_providers[0] if used_providers else primary_prov
+    resolved_model = used_models[0] if used_models else ""
+    vision_count = sum(1 for it in work_items if it.get("data_url"))
+
+    analysis = {
+        "mode": "notebook",
+        "paper_style": "clean" if (paper_style or "").strip().lower() == "clean" else "ruled",
+        "title": resolved_title,
+        "subtitle": f"Transcribed Digital Notebook ({len(notebook_pages)} pages, selectable text & cleaned diagrams)",
+        "subject_area": subject_area or "Handwritten Notes",
+        "overview": "",
+        "notebook_pages": notebook_pages,
+        "sections": sections_compat,
+        "tables": tables_compat,
+        "takeaways": [],
+        "extracted_raw_text": "\n\n".join(f"### Page {p['page']}\n{p['text']}" for p in pages_for_chat if p["text"]),
+    }
+    return {
+        "analysis": analysis,
+        "provider": resolved_prov,
+        "model": resolved_model,
+        "pages": pages_for_chat,
+        "vision_pages_processed": vision_count,
+        "total_source_pages": total_source_pages,
+    }

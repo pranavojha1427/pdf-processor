@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import io
+import re
 import zipfile
 from html import escape as html_escape
 from pathlib import Path
@@ -10,6 +13,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import pymupdf
 import xlsxwriter
+from PIL import Image
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
@@ -18,6 +22,66 @@ from pptx.util import Inches, Pt
 from .optimize_ocr import convert_to_pdfa
 
 SUPPORTED_AI_EXPORT_FORMATS = {"pdf", "pdfa", "docx", "pptx", "xlsx", "md", "txt"}
+
+
+def _normalize_math_unicode(text: str) -> str:
+    """Normalize common ASCII math shorthands cleanly to standard Unicode symbols."""
+    s = str(text or "")
+    for old, new in (("=>", "⇒"), ("->", "→"), (">=", "≥"), ("<=", "≤"), ("!=", "≠"), ("+/-", "±"), ("~=", "≈")):
+        s = s.replace(old, new)
+    return s
+
+
+def _split_math_tokens(text: str) -> list[tuple[str, str]]:
+    """Split text into ('plain'|'sub'|'sup', content) tuples for sub/superscript formatting."""
+    clean = _normalize_math_unicode(text)
+    pattern = re.compile(
+        r"(?P<base>[A-Za-z0-9\u0391-\u03C9])_(?:\{(?P<sub_b>[^}]{1,12})\}|(?P<sub_s>[A-Za-z0-9,]{1,4})\b)"
+        r"|\^(?:\{(?P<sup_b>[^}]{1,12})\}|(?P<sup_s>[-+]?[A-Za-z0-9]{1,4})\b)"
+    )
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    for m in pattern.finditer(clean):
+        if m.start() > pos:
+            tokens.append(("plain", clean[pos : m.start()]))
+        if m.group("base") is not None:
+            tokens.append(("plain", m.group("base")))
+            tokens.append(("sub", m.group("sub_b") or m.group("sub_s") or ""))
+        else:
+            tokens.append(("sup", m.group("sup_b") or m.group("sup_s") or ""))
+        pos = m.end()
+    if pos < len(clean):
+        tokens.append(("plain", clean[pos:]))
+    return tokens or [("plain", "")]
+
+
+def _format_math_html(text: str) -> str:
+    """Format Unicode math expressions with crisp HTML <sub>/<sup> subscripts and superscripts."""
+    out: list[str] = []
+    for kind, val in _split_math_tokens(text):
+        esc = html_escape(val)
+        if kind == "sub":
+            out.append(f"<sub>{esc}</sub>")
+        elif kind == "sup":
+            out.append(f"<sup>{esc}</sup>")
+        else:
+            out.append(esc)
+    return "".join(out)
+
+
+def _decode_png_data_url(data_url: str) -> tuple[bytes, int, int] | None:
+    """Decode a data:image/png;base64,... string cleanly into (bytes, width, height)."""
+    raw = str(data_url or "")
+    if not raw.startswith("data:image/"):
+        return None
+    try:
+        _, b64 = raw.split(",", 1)
+        png_bytes = base64.b64decode(b64)
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            w, h = im.size
+        return png_bytes, w, h
+    except Exception:
+        return None
 
 
 def format_analysis_markdown(data: dict[str, Any]) -> str:
@@ -38,6 +102,37 @@ def format_analysis_markdown(data: dict[str, Any]) -> str:
         lines.append("## Overview")
         lines.append(str(data["overview"]).strip())
         lines.append("")
+
+    if data.get("notebook_pages"):
+        for pg in data["notebook_pages"]:
+            lines.append(f"---")
+            lines.append(f"### Source Page {pg.get('page', '')}")
+            for blk in pg.get("blocks") or []:
+                bt = blk.get("type")
+                if bt == "heading":
+                    lines.append(f"#### {blk.get('text', '')}")
+                elif bt == "label":
+                    lines.append(f"**{blk.get('text', '')}**")
+                elif bt == "diagram":
+                    cap = blk.get("caption") or "Inline Diagram"
+                    lines.append(f"> *[Diagram: {cap}]*")
+                elif bt == "math":
+                    lines.append(f"`{_normalize_math_unicode(blk.get('text', ''))}`  ")
+                elif bt == "bullet":
+                    lines.append(f"- {blk.get('text', '')}")
+                elif bt == "table":
+                    headers = [str(h).strip() for h in (blk.get("headers") or [])]
+                    rows = blk.get("rows") or []
+                    if headers:
+                        lines.append("| " + " | ".join(headers) + " |")
+                        lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
+                        for r in rows:
+                            padded = [str(r[i]).strip() if i < len(r) else "" for i in range(len(headers))]
+                            lines.append("| " + " | ".join(padded) + " |")
+                elif blk.get("text"):
+                    lines.append(str(blk["text"]))
+            lines.append("")
+        return "\n".join(lines).strip() + "\n"
 
     for sec in data.get("sections") or []:
         heading = (sec.get("heading") or "Section").strip()
@@ -153,7 +248,109 @@ def _build_story_html(data: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _export_notebook_pdf(data: dict[str, Any], out_path: Path) -> Path:
+    """Render transcribed notebook pages with ruled lines, selectable Unicode math, and cleaned inline diagrams."""
+    paper_style = str(data.get("paper_style") or "ruled").strip().lower()
+    is_ruled = paper_style != "clean"
+    header_title = str(data.get("title") or "Digital Notebook").strip()[:72]
+
+    arch = pymupdf.Archive()
+    diag_counter = 0
+
+    body_parts: list[str] = [
+        """<!DOCTYPE html><html><head><meta charset="utf-8"/><style>
+        body { font-family: sans-serif; font-style: italic; font-size: 10.5pt; line-height: 20pt; color: #1b3668; margin: 0; }
+        .qhead { color: #1e293b; font-size: 10.8pt; margin: 8pt 0 2pt 0; break-after: avoid; }
+        .ans { color: #1d4ed8; text-decoration: underline; margin: 0 0 2pt 0; break-after: avoid; }
+        .mline { margin: 0; color: #1b3668; }
+        .tline { margin: 0 0 2pt 0; color: #1b3668; }
+        .bline { margin: 0 0 2pt 12pt; color: #1b3668; }
+        .nline { margin: 2pt 0 2pt 0; color: #475569; font-size: 9.8pt; }
+        .diag { text-align: center; margin: 6pt 0; break-inside: avoid; }
+        table { width: 100%; border-collapse: collapse; margin: 6pt 0 8pt 0; font-size: 9.5pt; font-style: normal; break-inside: avoid; }
+        th { background-color: #eef2ff; color: #1e3a8a; padding: 4pt 6pt; text-align: left; border: 0.75pt solid #94a3b8; }
+        td { padding: 4pt 6pt; border: 0.75pt solid #cbd5e1; color: #1e293b; vertical-align: top; }
+        </style></head><body>"""
+    ]
+
+    for pg in data.get("notebook_pages") or []:
+        for blk in pg.get("blocks") or []:
+            bt = str(blk.get("type") or "text").lower()
+            if bt == "diagram":
+                dec = _decode_png_data_url(blk.get("image_data_url", ""))
+                if dec:
+                    png_bytes, _w, _h = dec
+                    name = f"diag_{diag_counter}.png"
+                    diag_counter += 1
+                    arch.add(png_bytes, name)
+                    body_parts.append(f'<div class="diag"><img src="{name}" style="max-width: 390pt; max-height: 220pt;"/></div>')
+            elif bt == "table":
+                headers = [str(h).strip() for h in (blk.get("headers") or [])]
+                rows = blk.get("rows") or []
+                if headers:
+                    body_parts.append("<table><thead><tr>" + "".join(f"<th>{_format_math_html(h)}</th>" for h in headers) + "</tr></thead><tbody>")
+                    for r in rows:
+                        cells = "".join(f"<td>{_format_math_html(str(r[i])) if i < len(r) else ''}</td>" for i in range(len(headers)))
+                        body_parts.append(f"<tr>{cells}</tr>")
+                    body_parts.append("</tbody></table>")
+            else:
+                txt = str(blk.get("text") or "").strip()
+                if not txt:
+                    continue
+                fmt_txt = _format_math_html(txt)
+                if bt == "heading":
+                    body_parts.append(f'<p class="qhead">{fmt_txt}</p>')
+                elif bt == "label":
+                    body_parts.append(f'<p class="ans">{fmt_txt}</p>')
+                elif bt == "math":
+                    body_parts.append(f'<p class="mline">{fmt_txt}</p>')
+                elif bt == "bullet":
+                    body_parts.append(f'<p class="bline">{fmt_txt}</p>')
+                elif bt == "note":
+                    body_parts.append(f'<p class="nline">{fmt_txt}</p>')
+                else:
+                    body_parts.append(f'<p class="tline">{fmt_txt}</p>')
+
+    body_parts.append("</body></html>")
+    story = pymupdf.Story(html="".join(body_parts), archive=arch if diag_counter else None)
+    raw_buf = io.BytesIO()
+    writer = pymupdf.DocumentWriter(raw_buf)
+    mediabox = pymupdf.paper_rect("a4")
+    where = pymupdf.Rect(58, 52, 554, 806)
+    try:
+        more = True
+        while more:
+            dev = writer.begin_page(mediabox)
+            more, _ = story.place(where)
+            story.draw(dev, None)
+            writer.end_page()
+    finally:
+        writer.close()
+        del writer
+        del story
+
+    with pymupdf.open(stream=raw_buf.getvalue(), filetype="pdf") as doc:
+        for p_idx, page in enumerate(doc, start=1):
+            sh = page.new_shape()
+            if is_ruled:
+                sh.draw_line((46, 44), (46, 820))
+                sh.finish(color=(0.91, 0.72, 0.75), width=0.8)
+                for y in range(66, 816, 20):
+                    sh.draw_line((48, y), (566, y))
+                    sh.finish(color=(0.86, 0.90, 0.96), width=0.55)
+            sh.draw_line((58, 44), (554, 44))
+            sh.finish(color=(0.82, 0.87, 0.94), width=0.6)
+            sh.commit(overlay=False)
+            page.insert_text((58, 34), header_title, fontsize=9.5, color=(0.35, 0.42, 0.52))
+            num_str = str(p_idx)
+            page.insert_text((554 - len(num_str) * 6, 34), num_str, fontsize=9.5, color=(0.35, 0.42, 0.52))
+        doc.save(str(out_path), garbage=3, deflate=True)
+    return out_path
+
+
 def _export_pdf(data: dict[str, Any], out_path: Path) -> Path:
+    if data.get("notebook_pages"):
+        return _export_notebook_pdf(data, out_path)
     html = _build_story_html(data)
     story = pymupdf.Story(html=html)
     writer = pymupdf.DocumentWriter(str(out_path))
@@ -173,62 +370,49 @@ def _export_pdf(data: dict[str, Any], out_path: Path) -> Path:
     return out_path
 
 
-def _export_docx(data: dict[str, Any], out_path: Path) -> Path:
-    """Create a rich styled editable Word (.docx) document directly via OOXML."""
-    body_xml: list[str] = []
+def _docx_math_runs(text: str, *, color: str = "0F172A", size_half_pt: int = 22, bold: bool = False, italic: bool = False) -> str:
+    """Build Word OOXML <w:r> elements preserving sub/superscripts and line breaks."""
+    base_flags = f'<w:color w:val="{color}"/><w:sz w:val="{size_half_pt}"/><w:szCs w:val="{size_half_pt}"/>'
+    if bold:
+        base_flags += "<w:b/>"
+    if italic:
+        base_flags += "<w:i/>"
 
-    def add_para(text: str, *, style: str = "Normal", color: str = "0F172A", size_half_pt: int = 22, bold: bool = False, italic: bool = False, shade: str | None = None, left_border: str | None = None, space_after: int = 120) -> None:
+    lines = str(text or "").split("\n")
+    runs: list[str] = []
+    for idx, line in enumerate(lines):
+        if idx > 0:
+            runs.append("<w:r><w:br/></w:r>")
+        for kind, val in _split_math_tokens(line):
+            va = '<w:vertAlign w:val="subscript"/>' if kind == "sub" else ('<w:vertAlign w:val="superscript"/>' if kind == "sup" else "")
+            runs.append(f'<w:r><w:rPr>{base_flags}{va}</w:rPr><w:t xml:space="preserve">{xml_escape(val)}</w:t></w:r>')
+    return "".join(runs)
+
+
+def _export_docx(data: dict[str, Any], out_path: Path) -> Path:
+    """Create a rich styled editable Word (.docx) document directly via OOXML, with inline diagrams."""
+    body_xml: list[str] = []
+    media_files: list[tuple[str, bytes]] = []
+
+    def add_para(text: str, *, style: str = "Normal", color: str = "0F172A", size_half_pt: int = 22, bold: bool = False, italic: bool = False, underline: bool = False, shade: str | None = None, left_border: str | None = None, indent_left: int = 0, space_after: int = 100) -> None:
         ppr = [f'<w:pStyle w:val="{style}"/>', f'<w:spacing w:after="{space_after}" w:line="276" w:lineRule="auto"/>']
+        if indent_left > 0:
+            ppr.append(f'<w:ind w:left="{indent_left}"/>')
         if shade:
             ppr.append(f'<w:shd w:val="clear" w:color="auto" w:fill="{shade}"/>')
         if left_border:
             ppr.append(f'<w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="{left_border}"/></w:pBdr>')
-        rpr = [f'<w:color w:val="{color}"/>', f'<w:sz w:val="{size_half_pt}"/>', f'<w:szCs w:val="{size_half_pt}"/>']
-        if bold:
-            rpr.append("<w:b/>")
-        if italic:
-            rpr.append("<w:i/>")
-        lines = str(text or "").split("\n")
-        runs = []
-        for idx, line in enumerate(lines):
-            if idx > 0:
-                runs.append("<w:r><w:br/></w:r>")
-            runs.append(f"<w:r><w:rPr>{''.join(rpr)}</w:rPr><w:t xml:space=\"preserve\">{xml_escape(line)}</w:t></w:r>")
-        body_xml.append(f"<w:p><w:pPr>{''.join(ppr)}</w:pPr>{''.join(runs)}</w:p>")
+        runs_xml = _docx_math_runs(text, color=color, size_half_pt=size_half_pt, bold=bold, italic=italic)
+        if underline:
+            runs_xml = runs_xml.replace("<w:rPr>", '<w:rPr><w:u w:val="single"/>')
+        body_xml.append(f"<w:p><w:pPr>{''.join(ppr)}</w:pPr>{runs_xml}</w:p>")
 
-    subject = str(data.get("subject_area") or "").strip()
-    if subject:
-        add_para(subject.upper(), color="2563EB", size_half_pt=18, bold=True, space_after=40)
-    add_para(str(data.get("title") or "AI Document Analysis"), color="0F172A", size_half_pt=40, bold=True, space_after=80)
-    if data.get("subtitle"):
-        add_para(str(data["subtitle"]), color="475569", size_half_pt=24, italic=True, space_after=180)
-    if data.get("overview"):
-        add_para(f"Concept Overview\n{data['overview']}", color="1E293B", size_half_pt=22, shade="EFF6FF", left_border="2563EB", space_after=180)
-
-    for sec in data.get("sections") or []:
-        add_para(str(sec.get("heading") or "Section"), color="1E3A8A", size_half_pt=28, bold=True, space_after=80)
-        if sec.get("explanation"):
-            add_para(str(sec["explanation"]), color="1E293B", size_half_pt=22, space_after=100)
-        for kp in sec.get("key_points") or []:
-            if str(kp).strip():
-                add_para(f"•  {str(kp).strip()}", color="1E293B", size_half_pt=21, space_after=60)
-        for fm in sec.get("formulas") or []:
-            if str(fm).strip():
-                add_para(f"Formula / Note:  {str(fm).strip()}", color="0F172A", size_half_pt=21, bold=True, shade="F1F5F9", left_border="0D9488", space_after=100)
-
-    for tbl in data.get("tables") or []:
-        headers = [str(h).strip() for h in (tbl.get("headers") or [])]
-        rows = tbl.get("rows") or []
-        if not headers:
-            continue
-        if tbl.get("title"):
-            add_para(str(tbl["title"]), color="1E3A8A", size_half_pt=26, bold=True, space_after=80)
+    def add_table(headers: list[str], rows: list[list[Any]]) -> None:
         col_w = max(1200, int(9000 / max(1, len(headers))))
         tbl_rows = []
         hdr_cells = "".join(
             f'<w:tc><w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="1E3A8A"/></w:tcPr>'
-            f'<w:p><w:r><w:rPr><w:b/><w:color w:val="FFFFFF"/><w:sz w:val="20"/></w:rPr>'
-            f'<w:t xml:space="preserve">{xml_escape(h)}</w:t></w:r></w:p></w:tc>'
+            f'<w:p>{_docx_math_runs(h, color="FFFFFF", size_half_pt=20, bold=True)}</w:p></w:tc>'
             for h in headers
         )
         tbl_rows.append(f"<w:tr>{hdr_cells}</w:tr>")
@@ -236,8 +420,7 @@ def _export_docx(data: dict[str, Any], out_path: Path) -> Path:
             fill = "F8FAFC" if r_idx % 2 == 1 else "FFFFFF"
             cells = "".join(
                 f'<w:tc><w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="{fill}"/></w:tcPr>'
-                f'<w:p><w:r><w:rPr><w:color w:val="0F172A"/><w:sz w:val="20"/></w:rPr>'
-                f'<w:t xml:space="preserve">{xml_escape(str(row[i])) if i < len(row) else ""}</w:t></w:r></w:p></w:tc>'
+                f'<w:p>{_docx_math_runs(str(row[i]) if i < len(row) else "", color="0F172A", size_half_pt=20)}</w:p></w:tc>'
                 for i in range(len(headers))
             )
             tbl_rows.append(f"<w:tr>{cells}</w:tr>")
@@ -249,25 +432,111 @@ def _export_docx(data: dict[str, Any], out_path: Path) -> Path:
             '<w:insideH w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideV w:val="single" w:sz="4" w:color="CBD5E1"/>'
             '</w:tblBorders></w:tblPr>' + "".join(tbl_rows) + "</w:tbl>"
         )
-        add_para("", space_after=100)
+        add_para("", space_after=80)
 
-    takeaways = [str(t).strip() for t in (data.get("takeaways") or []) if str(t).strip()]
-    if takeaways:
-        add_para("Key Takeaways", color="065F46", size_half_pt=26, bold=True, space_after=80)
-        for tk in takeaways:
-            add_para(f"✓  {tk}", color="064E3B", size_half_pt=21, shade="ECFDF5", left_border="10B981", space_after=60)
+    def add_image(png_bytes: bytes, w_px: int, h_px: int) -> None:
+        img_idx = len(media_files) + 1
+        media_name = f"diag_{img_idx}.png"
+        rid = f"rIdImg{img_idx}"
+        media_files.append((media_name, png_bytes))
+        max_w_emu = 4900000
+        max_h_emu = 3200000
+        cx = int(max(1, w_px) * 9525)
+        cy = int(max(1, h_px) * 9525)
+        scale = min(1.0, max_w_emu / cx, max_h_emu / cy)
+        cx = max(100000, int(cx * scale))
+        cy = max(100000, int(cy * scale))
+        body_xml.append(
+            f'<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="100"/></w:pPr><w:r><w:drawing>'
+            f'<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+            f'<wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{img_idx}" name="Diagram{img_idx}"/>'
+            f'<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            f'<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            f'<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            f'<pic:nvPicPr><pic:cNvPr id="{img_idx}" name="{media_name}"/><pic:cNvPicPr/></pic:nvPicPr>'
+            f'<pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+            f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+            f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>'
+            f'</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
+        )
+
+    subject = str(data.get("subject_area") or "").strip()
+    if subject:
+        add_para(subject.upper(), color="2563EB", size_half_pt=18, bold=True, space_after=40)
+    add_para(str(data.get("title") or "AI Document Analysis"), color="0F172A", size_half_pt=36, bold=True, space_after=80)
+    if data.get("subtitle"):
+        add_para(str(data["subtitle"]), color="475569", size_half_pt=22, italic=True, space_after=160)
+
+    if data.get("notebook_pages"):
+        for pg in data["notebook_pages"]:
+            for blk in pg.get("blocks") or []:
+                bt = str(blk.get("type") or "text").lower()
+                if bt == "diagram":
+                    dec = _decode_png_data_url(blk.get("image_data_url", ""))
+                    if dec:
+                        add_image(dec[0], dec[1], dec[2])
+                elif bt == "table":
+                    headers = [str(h).strip() for h in (blk.get("headers") or [])]
+                    if headers:
+                        add_table(headers, blk.get("rows") or [])
+                else:
+                    txt = str(blk.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    if bt == "heading":
+                        add_para(txt, color="1E293B", size_half_pt=24, italic=True, space_after=60)
+                    elif bt == "label":
+                        add_para(txt, color="1D4ED8", size_half_pt=22, italic=True, underline=True, space_after=40)
+                    elif bt == "math":
+                        add_para(txt, color="1B3668", size_half_pt=21, italic=True, space_after=40)
+                    elif bt == "bullet":
+                        add_para(txt, color="1B3668", size_half_pt=21, italic=True, indent_left=320, space_after=40)
+                    elif bt == "note":
+                        add_para(txt, color="475569", size_half_pt=20, italic=True, space_after=60)
+                    else:
+                        add_para(txt, color="1B3668", size_half_pt=21, italic=True, space_after=60)
+    else:
+        if data.get("overview"):
+            add_para(f"Concept Overview\n{data['overview']}", color="1E293B", size_half_pt=22, shade="EFF6FF", left_border="2563EB", space_after=180)
+
+        for sec in data.get("sections") or []:
+            add_para(str(sec.get("heading") or "Section"), color="1E3A8A", size_half_pt=28, bold=True, space_after=80)
+            if sec.get("explanation"):
+                add_para(str(sec["explanation"]), color="1E293B", size_half_pt=22, space_after=100)
+            for kp in sec.get("key_points") or []:
+                if str(kp).strip():
+                    add_para(f"•  {str(kp).strip()}", color="1E293B", size_half_pt=21, space_after=60)
+            for fm in sec.get("formulas") or []:
+                if str(fm).strip():
+                    add_para(f"Formula / Note:  {str(fm).strip()}", color="0F172A", size_half_pt=21, bold=True, shade="F1F5F9", left_border="0D9488", space_after=100)
+
+        for tbl in data.get("tables") or []:
+            headers = [str(h).strip() for h in (tbl.get("headers") or [])]
+            if not headers:
+                continue
+            if tbl.get("title"):
+                add_para(str(tbl["title"]), color="1E3A8A", size_half_pt=26, bold=True, space_after=80)
+            add_table(headers, tbl.get("rows") or [])
+
+        takeaways = [str(t).strip() for t in (data.get("takeaways") or []) if str(t).strip()]
+        if takeaways:
+            add_para("Key Takeaways", color="065F46", size_half_pt=26, bold=True, space_after=80)
+            for tk in takeaways:
+                add_para(f"✓  {tk}", color="064E3B", size_half_pt=21, shade="ECFDF5", left_border="10B981", space_after=60)
 
     document_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         f'<w:body>{"".join(body_xml)}'
         '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>'
         '</w:body></w:document>'
     )
+    png_default = '<Default Extension="png" ContentType="image/png"/>' if media_files else ""
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        f'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>{png_default}'
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
         '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
@@ -279,10 +548,14 @@ def _export_docx(data: dict[str, Any], out_path: Path) -> Path:
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
         "</Relationships>"
     )
+    img_rels = "".join(
+        f'<Relationship Id="rIdImg{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{name}"/>'
+        for idx, (name, _bytes) in enumerate(media_files, start=1)
+    )
     doc_rels = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>{img_rels}'
         "</Relationships>"
     )
     styles_xml = (
@@ -299,6 +572,8 @@ def _export_docx(data: dict[str, Any], out_path: Path) -> Path:
         zf.writestr("word/_rels/document.xml.rels", doc_rels)
         zf.writestr("word/styles.xml", styles_xml)
         zf.writestr("word/document.xml", document_xml.encode("utf-8"))
+        for media_name, media_bytes in media_files:
+            zf.writestr(f"word/media/{media_name}", media_bytes)
     return out_path
 
 
@@ -378,6 +653,43 @@ def _export_pptx(data: dict[str, Any], out_path: Path) -> Path:
         p.text = str(data["overview"])
         p.font.size = Pt(20)
         p.font.color.rgb = RGBColor(15, 23, 42)
+
+    # 2b. Notebook Page Slides (when Digital Notebook pages + diagrams are present)
+    if data.get("notebook_pages"):
+        for pg in data["notebook_pages"]:
+            pno = pg.get("page", "")
+            blks = pg.get("blocks") or []
+            heading = next((b.get("text") for b in blks if b.get("type") == "heading" and b.get("text")), f"Notes — Page {pno}")
+            diags = [dec for b in blks if b.get("type") == "diagram" for dec in [_decode_png_data_url(b.get("image_data_url", ""))] if dec]
+            s = prs.slides.add_slide(blank)
+            _add_slide_header(s, str(heading)[:90], badge=f"PAGE {pno}")
+            txt_w = Inches(7.3) if diags else Inches(12.0)
+            box = s.shapes.add_textbox(Inches(0.55), Inches(1.38), txt_w, Inches(5.7))
+            tf2 = box.text_frame
+            tf2.word_wrap = True
+            first = True
+            for b in blks:
+                bt = b.get("type")
+                if bt in ("heading", "diagram", "table"):
+                    continue
+                txt = _normalize_math_unicode(b.get("text") or "").strip()
+                if not txt:
+                    continue
+                p = tf2.paragraphs[0] if first else tf2.add_paragraph()
+                first = False
+                p.text = f"• {txt}" if bt == "bullet" else txt
+                p.font.size = Pt(13)
+                p.font.bold = bt == "label"
+                p.font.color.rgb = RGBColor(29, 78, 216) if bt == "label" else RGBColor(27, 54, 104)
+                p.space_after = Pt(4)
+            if diags:
+                png_bytes, dw, dh = diags[0]
+                max_w_in, max_h_in = 4.9, 5.2
+                scale = min(max_w_in / max(1, dw / 96.0), max_h_in / max(1, dh / 96.0))
+                w_in = max(1.2, (dw / 96.0) * scale)
+                s.shapes.add_picture(io.BytesIO(png_bytes), Inches(8.0), Inches(1.45), width=Inches(w_in))
+        prs.save(str(out_path))
+        return out_path
 
     # 3. Section Slides (cleanly paginated so bullets never clip)
     for sec in data.get("sections") or []:
