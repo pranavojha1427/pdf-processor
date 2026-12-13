@@ -24,9 +24,63 @@ from .optimize_ocr import convert_to_pdfa
 SUPPORTED_AI_EXPORT_FORMATS = {"pdf", "pdfa", "docx", "pptx", "xlsx", "md", "txt"}
 
 
+_LATEX_SYMBOL_MAP = (
+    (r"\therefore", "∴"),
+    (r"\because", "∵"),
+    (r"\Rightarrow", "⇒"),
+    (r"\rightarrow", "→"),
+    (r"\approx", "≈"),
+    (r"\simeq", "≃"),
+    (r"\equiv", "≡"),
+    (r"\neq", "≠"),
+    (r"\leq", "≤"),
+    (r"\geq", "≥"),
+    (r"\le", "≤"),
+    (r"\ge", "≥"),
+    (r"\times", "×"),
+    (r"\cdot", "·"),
+    (r"\div", "÷"),
+    (r"\pm", "±"),
+    (r"\infty", "∞"),
+    (r"\angle", "∠"),
+    (r"\circ", "°"),
+    (r"\alpha", "α"),
+    (r"\beta", "β"),
+    (r"\gamma", "γ"),
+    (r"\Delta", "Δ"),
+    (r"\delta", "δ"),
+    (r"\theta", "θ"),
+    (r"\phi", "φ"),
+    (r"\varphi", "φ"),
+    (r"\omega", "ω"),
+    (r"\Omega", "Ω"),
+    (r"\mu", "μ"),
+    (r"\pi", "π"),
+)
+
+
+def _format_latex_frac(match: re.Match[str]) -> str:
+    """Format a flat LaTeX fraction into readable inline Unicode notation."""
+    num = match.group(1).strip()
+    den = match.group(2).strip()
+    num_s = f"({num})" if any(ch in num for ch in ("+", "-", " ")) else num
+    den_s = den if (len(den) <= 3 and den.isalnum()) else f"({den})"
+    return f"{num_s} / {den_s}"
+
+
 def _normalize_math_unicode(text: str) -> str:
-    """Normalize common ASCII math shorthands cleanly to standard Unicode symbols."""
+    """Normalize common ASCII/LaTeX math shorthands cleanly to standard Unicode symbols."""
     s = str(text or "")
+    for _ in range(4):
+        updated = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
+        updated = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", _format_latex_frac, updated)
+        if updated == s:
+            break
+        s = updated
+    s = re.sub(r"\\mu\s+([FHAmVsWΩ])", r"μ\1", s)
+    for cmd, sym in _LATEX_SYMBOL_MAP:
+        s = s.replace(cmd, sym)
+    s = s.replace(r"\%", "%")
     for old, new in (("=>", "⇒"), ("->", "→"), (">=", "≥"), ("<=", "≤"), ("!=", "≠"), ("+/-", "±"), ("~=", "≈")):
         s = s.replace(old, new)
     return s
@@ -260,14 +314,15 @@ def _export_notebook_pdf(data: dict[str, Any], out_path: Path) -> Path:
     body_parts: list[str] = [
         """<!DOCTYPE html><html><head><meta charset="utf-8"/><style>
         body { font-family: sans-serif; font-style: italic; font-size: 10.5pt; line-height: 20pt; color: #1b3668; margin: 0; }
-        .qhead { color: #1e293b; font-size: 10.8pt; margin: 8pt 0 2pt 0; break-after: avoid; }
-        .ans { color: #1d4ed8; text-decoration: underline; margin: 0 0 2pt 0; break-after: avoid; }
-        .mline { margin: 0; color: #1b3668; }
-        .tline { margin: 0 0 2pt 0; color: #1b3668; }
-        .bline { margin: 0 0 2pt 12pt; color: #1b3668; }
-        .nline { margin: 2pt 0 2pt 0; color: #475569; font-size: 9.8pt; }
-        .diag { text-align: center; margin: 6pt 0; break-inside: avoid; }
-        table { width: 100%; border-collapse: collapse; margin: 6pt 0 8pt 0; font-size: 9.5pt; font-style: normal; break-inside: avoid; }
+        p { margin: 0 0 2pt 0; }
+        .qhead { color: #1e293b; font-size: 10.8pt; font-weight: bold; }
+        .ans { color: #1d4ed8; text-decoration: underline; }
+        .mline { color: #1b3668; }
+        .tline { color: #1b3668; }
+        .bline { color: #1b3668; padding-left: 12pt; }
+        .nline { color: #475569; font-size: 9.8pt; }
+        .diag { text-align: center; padding-top: 4pt; padding-bottom: 4pt; }
+        table { width: 100%; border-collapse: collapse; margin: 6pt 0; font-size: 9.5pt; font-style: normal; }
         th { background-color: #eef2ff; color: #1e3a8a; padding: 4pt 6pt; text-align: left; border: 0.75pt solid #94a3b8; }
         td { padding: 4pt 6pt; border: 0.75pt solid #cbd5e1; color: #1e293b; vertical-align: top; }
         </style></head><body>"""
@@ -279,11 +334,15 @@ def _export_notebook_pdf(data: dict[str, Any], out_path: Path) -> Path:
             if bt == "diagram":
                 dec = _decode_png_data_url(blk.get("image_data_url", ""))
                 if dec:
-                    png_bytes, _w, _h = dec
+                    png_bytes, w, h = dec
                     name = f"diag_{diag_counter}.png"
                     diag_counter += 1
                     arch.add(png_bytes, name)
-                    body_parts.append(f'<div class="diag"><img src="{name}" style="max-width: 390pt; max-height: 220pt;"/></div>')
+                    # Pass explicit integer pt dimensions instead of CSS max-* or break-inside:avoid so MuPDF never overflows off-page
+                    sc = min(390.0 / max(1, w), 220.0 / max(1, h), 1.0)
+                    w_pt = max(20, int(round(w * sc)))
+                    h_pt = max(20, int(round(h * sc)))
+                    body_parts.append(f'<div class="diag"><img src="{name}" width="{w_pt}" height="{h_pt}"/></div>')
             elif bt == "table":
                 headers = [str(h).strip() for h in (blk.get("headers") or [])]
                 rows = blk.get("rows") or []

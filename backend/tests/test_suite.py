@@ -1109,6 +1109,40 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             )
             self.assertEqual(r_empty_exp.status_code, 400, r_empty_exp.text)
 
+            # Verify 24-page notebook PDF with many diagrams & LaTeX shorthands exports Q1..Q16 with zero Story overflow drops
+            multi_nb = {
+                "mode": "notebook",
+                "paper_style": "ruled",
+                "title": "Analog Circuits Complete",
+                "notebook_pages": [
+                    {
+                        "page": qn,
+                        "blocks": [
+                            {"type": "heading", "text": f"{qn}) Question {qn} Heading"},
+                            {"type": "diagram", "image_data_url": diag_blk["image_data_url"], "caption": f"Fig {qn}"},
+                            {"type": "math", "text": r"f_o = \frac{1}{2\pi\sqrt{L C}}, C = 10 \mu F, \therefore \beta = 50"},
+                            {"type": "text", "text": f"Complete derivation body line for Question {qn} up to final answer {qn}."},
+                        ],
+                    }
+                    for qn in range(1, 17)
+                ],
+            }
+            r_all16 = self.client.post(
+                "/api/ai/export",
+                json={"analysis": multi_nb, "format": "pdf", "filename_stem": "analog_all_16"},
+            )
+            self.assertEqual(r_all16.status_code, 200, r_all16.text)
+            with pymupdf.open(stream=r_all16.content, filetype="pdf") as d16:
+                full16 = "\n".join(p.get_text() for p in d16).replace("\ufb01", "fi").replace("\ufb02", "fl")
+                for qn in range(1, 17):
+                    self.assertIn(f"{qn}) Question {qn} Heading", full16)
+                    self.assertIn(f"Question {qn} up to final answer {qn}.", full16)
+                self.assertIn("1 / (2π√(L C))", full16)
+                self.assertIn("10 μF", full16)
+                self.assertIn("∴ β = 50", full16)
+                self.assertNotIn(r"\frac", full16)
+                self.assertNotIn(r"\sqrt", full16)
+
             # Verify Attempt 3 plain-text fallback recovers when all JSON attempts emit unparseable text
             r_nb_fb = self.client.post(
                 "/api/ai/analyze",

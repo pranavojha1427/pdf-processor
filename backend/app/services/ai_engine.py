@@ -613,7 +613,7 @@ async def extract_pages_hybrid(
     gemini_key: str | None = None,
     ollama_url: str | None = None,
     ollama_model: str | None = None,
-    max_vision_pages: int = 24,
+    max_vision_pages: int = 30,
     force_vision: bool = False,
     page_range: str | None = None,
 ) -> dict[str, Any]:
@@ -704,7 +704,7 @@ async def extract_pages_hybrid(
                     gemini_key=gemini_key,
                     ollama_url=ollama_url,
                     ollama_model=ollama_model,
-                    max_tokens=2600,
+                    max_tokens=3600,
                     temperature=0.15,
                 )
             return batch, res
@@ -857,13 +857,13 @@ async def analyze_concept_structured(
 ) -> dict[str, Any]:
     """Turn extracted image/PDF notes into analyzed, export-ready structured JSON."""
     is_groq = (provider or "").strip().lower() == "groq"
-    combined = _collapse_pages_text(pages, max_chars=14000 if is_groq else 24000)
+    combined = _collapse_pages_text(pages, max_chars=20000 if is_groq else 36000)
     if not combined.strip():
         raise ValueError("No text or visual content could be extracted from the uploaded file(s).")
 
     focus_line = f"\nUser special instructions: {instructions.strip()}" if instructions.strip() else ""
     prompt = f"""Analyze the following extracted text/notes/diagrams from the user's images or PDF.
-Understand the underlying concept deeply, fix broken OCR/handwriting typos cleanly where clear from technical context, and return ONE valid JSON object matching this exact schema:
+Understand the underlying concept deeply, cover EVERY question, problem, and topic from Page 1 through the very last page without stopping halfway or skipping later questions (e.g. if Q1 through Q16 exist across pages, include all of them cleanly), fix broken OCR/handwriting typos where clear from technical context, and return ONE valid JSON object matching this exact schema:
 {{
   "title": "Clear concise document/presentation title",
   "subtitle": "Concise topic or subject subtitle",
@@ -904,7 +904,7 @@ EXTRACTED CONTENT:
         gemini_key=gemini_key,
         ollama_url=ollama_url,
         ollama_model=ollama_model,
-        max_tokens=3200 if is_groq else (4400 if len(pages) > 10 else 3400),
+        max_tokens=4096 if is_groq else (6500 if len(pages) > 10 else 3600),
     )
     concept = _extract_json_object(res["content"])
     concept = _ensure_non_empty_concept_structure(
@@ -973,9 +973,9 @@ async def summarize_pages(
             {
                 "role": "user",
                 "content": (
-                    f"Create a {style_desc}{focus_hint} Return JSON with keys: "
+                    f"Create a {style_desc}{focus_hint} Cover all pages and questions from beginning to end. Return JSON with keys: "
                     "`title`, `subtitle`, `overview`, `sections` ([{heading, explanation, key_points, formulas}]), "
-                    "`tables` ([{title, headers, rows}]), `takeaways` ([...]).\n\nSOURCE:\n" + synthesis_source[:14000]
+                    "`tables` ([{title, headers, rows}]), `takeaways` ([...]).\n\nSOURCE:\n" + synthesis_source[:32000]
                 ),
             },
         ],
@@ -986,7 +986,7 @@ async def summarize_pages(
         gemini_key=gemini_key,
         ollama_url=ollama_url,
         ollama_model=ollama_model,
-        max_tokens=3600,
+        max_tokens=4800,
     )
     concept = _extract_json_object(res["content"])
     concept = _ensure_non_empty_concept_structure(
@@ -1056,7 +1056,8 @@ async def translate_pages(
             }
         )
 
-    for p in non_empty[:16]:
+    targets = non_empty[:30]
+    for p in targets:
         txt = p["text"].strip()
         if batch and batch_chars + len(txt) > 3600:
             await flush_batch(batch)
@@ -1069,7 +1070,7 @@ async def translate_pages(
 
     analysis = {
         "title": f"Translated Document ({target_language})",
-        "subtitle": f"Translated across {len(non_empty[:16])} page(s)",
+        "subtitle": f"Translated across {len(targets)} page(s)",
         "overview": f"Complete translation into {target_language}.",
         "sections": translated_sections,
         "tables": [],
@@ -1302,7 +1303,7 @@ async def transcribe_notebook_structured(
     gemini_key: str | None = None,
     ollama_url: str | None = None,
     ollama_model: str | None = None,
-    max_vision_pages: int = 24,
+    max_vision_pages: int = 30,
     force_vision: bool = True,
     page_range: str | None = None,
     paper_style: str = "ruled",
@@ -1409,8 +1410,8 @@ Return ONE strict JSON object:
   ]
 }}
 CRITICAL RULES:
-1. Transcribe EVERY equation step, numerical calculation, question statement, and sentence completely — NEVER summarize or drop steps.
-2. Put math/equations cleanly as separate `"math"` blocks line-by-line (use Unicode `α β Ω μ π √ ≈ ∴ ⇒ − ° ≤ ≥` and `X_Y` / `X^Z`, not LaTeX `$...$`).
+1. Transcribe EVERY question number verbatim (keep leading digits exact, e.g. 11) a), 12) b), 15) a), 16) a) — never drop digits or renumber), plus EVERY equation step, numerical calculation, and sentence completely — NEVER summarize or drop steps.
+2. Put math/equations cleanly as separate `"math"` blocks line-by-line using pure Unicode math (`α β γ Δ θ φ ω Ω μ π √ ≈ ≃ ≤ ≥ ≠ ± × ÷ · → ⇒ ∴ ∵ ∠ ° ∞ −`, `a / b`, and `X_Y` / `X^Z`) — NEVER emit raw LaTeX backslashes like `\\frac`, `\\mu`, `\\times`, or `$...$`.
 3. For every hand-drawn circuit, schematic, waveform plot, graph, or block diagram, emit `{{"type": "diagram", "box_2d": [ymin, xmin, ymax, xmax], "caption": "..."}}` right where it belongs in reading order.
 4. `box_2d` MUST be 4 integers `[top, left, bottom, right]` in `0..1000` normalized page scale enclosing the complete drawing + its component/axis labels cleanly without capturing prose paragraphs.{focus_extra}"""
 

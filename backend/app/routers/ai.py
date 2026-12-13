@@ -83,7 +83,7 @@ async def ai_analyze_endpoint(
                 await save_upload(f, job_dir, f"{i:03d}_{f.filename or 'input.pdf'}")
                 for i, f in enumerate(files)
             ]
-            vision_cap = 30 if primary_prov == "gemini" else (12 if primary_prov == "ollama" else 8)
+            vision_cap = 30 if primary_prov == "gemini" else (20 if primary_prov == "ollama" else 16)
             nb_res = await ai_engine.transcribe_notebook_structured(
                 saved,
                 instructions=instructions,
@@ -115,7 +115,7 @@ async def ai_analyze_endpoint(
                 for i, f in enumerate(files)
             ]
             is_concept_task = task in ("concept", "assistant")
-            vision_cap = (24 if is_concept_task else 16) if primary_prov == "gemini" else (10 if is_concept_task else 8)
+            vision_cap = 30 if primary_prov == "gemini" else (20 if primary_prov == "ollama" else 16)
             extracted = await ai_engine.extract_pages_hybrid(
                 saved,
                 provider=provider,
