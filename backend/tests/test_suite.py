@@ -963,6 +963,34 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             self.assertEqual(r_ol.json()["provider"], "ollama")
             self.assertEqual(r_ol.json()["analysis"]["title"], "Fourier Transform Fundamentals")
 
+            # Test PDF page_range filtering & even multi-page budget collapsing (e.g. 23-page notes)
+            from backend.app.services.ai_engine import _collapse_pages_text
+            multi_doc = pymupdf.open()
+            for i in range(4):
+                mp = multi_doc.new_page()
+                mp.insert_text((40, 60), f"Topic {i + 1}", fontsize=14)
+            multi_bytes = multi_doc.tobytes()
+            multi_doc.close()
+
+            r_rng = self.client.post(
+                "/api/ai/analyze",
+                files=[("files", ("analog_notes.pdf", multi_bytes, "application/pdf"))],
+                data={"task": "concept", "provider": "gemini", "force_vision": "true", "page_range": "2-3"},
+                headers={"X-Gemini-Key": "AQ.mock_valid"},
+            )
+            self.assertEqual(r_rng.status_code, 200, r_rng.text)
+            rng_data = r_rng.json()
+            self.assertEqual(rng_data["vision_pages_processed"], 2)
+            self.assertEqual(rng_data["total_source_pages"], 4)
+            self.assertEqual([p["page"] for p in rng_data["pages"]], [2, 3])
+
+            collapsed = _collapse_pages_text(
+                [{"page": i, "text": f"Page {i} " + ("x" * 1500)} for i in range(1, 24)],
+                max_chars=12000,
+            )
+            self.assertIn("### Page 1", collapsed)
+            self.assertIn("### Page 23", collapsed)
+
         # 3. Export structured analysis cleanly to ALL target formats: PDF, DOCX, PPTX, PDF/A, XLSX, MD
         for fmt in ("pdf", "docx", "pptx", "pdfa", "xlsx", "md"):
             r_exp = self.client.post(

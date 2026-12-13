@@ -15,15 +15,17 @@ import httpx
 import pymupdf
 from PIL import Image, ImageOps
 
+from .organize import parse_page_ranges
+
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GEMINI_NATIVE_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
-# Verified active models on live keys + standard fallback slugs
+# Verified active models on live keys + standard fallback slugs (fastest reliable models first)
 GROQ_TEXT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"]
 GROQ_VISION_MODELS = ["qwen/qwen3.8-27b", "meta-models/muse-spark-open"]
 
-GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+GEMINI_MODELS = ["gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash"]
 
 OLLAMA_VISION_FALLBACKS = ["llama3.2-vision", "qwen2.5vl", "gemma3", "llava"]
 OLLAMA_TEXT_FALLBACKS = ["llama3.2", "llama3.1", "qwen2.5", "gemma3", "mistral"]
@@ -191,7 +193,8 @@ async def call_ai_completion(
     )
     last_error = "AI call failed."
 
-    timeout = httpx.Timeout(120.0, connect=10.0)
+    has_ollama = any(p == "ollama" for p, _ in candidates)
+    timeout = httpx.Timeout(90.0 if has_ollama else 35.0, connect=8.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         for prov, cred in candidates:
             if prov == "gemini":
@@ -201,7 +204,7 @@ async def call_ai_completion(
                     url = f"{GEMINI_NATIVE_BASE}/{model}:generateContent"
                     headers = {"x-goog-api-key": cred, "Content-Type": "application/json"}
                     use_json = json_mode
-                    for attempt in range(3):
+                    for attempt in range(2):
                         payload = _messages_to_gemini_payload(
                             messages,
                             temperature=temperature,
@@ -212,7 +215,9 @@ async def call_ai_completion(
                             resp = await client.post(url, headers=headers, json=payload)
                         except httpx.HTTPError as exc:
                             last_error = f"gemini ({model}) network error: {exc}"
-                            await asyncio.sleep(0.8 * (attempt + 1))
+                            if isinstance(exc, httpx.TimeoutException) or attempt >= 1:
+                                break
+                            await asyncio.sleep(0.4)
                             continue
 
                         if resp.status_code == 200:
@@ -241,8 +246,10 @@ async def call_ai_completion(
                             break
                         if resp.status_code == 404 or "not found" in err_detail.lower() or "no longer available" in err_detail.lower():
                             break
-                        if resp.status_code == 429 and attempt < 2:
-                            await asyncio.sleep(2.5 * (attempt + 1))
+                        if resp.status_code in (500, 502, 503, 504):
+                            break
+                        if resp.status_code == 429 and attempt < 1:
+                            await asyncio.sleep(2.0)
                             continue
                         if resp.status_code == 400 and use_json:
                             use_json = False
@@ -290,14 +297,14 @@ async def call_ai_completion(
                 if json_mode and prov != "ollama":
                     payload["response_format"] = {"type": "json_object"}
 
-                for attempt in range(3):
+                for attempt in range(2):
                     try:
                         resp = await client.post(url, headers=headers, json=payload)
                     except httpx.HTTPError as exc:
                         last_error = f"{prov} ({model}) network error: {exc}"
-                        if prov == "ollama":
+                        if prov == "ollama" or isinstance(exc, httpx.TimeoutException) or attempt >= 1:
                             break
-                        await asyncio.sleep(1.0 * (attempt + 1))
+                        await asyncio.sleep(0.5)
                         continue
 
                     if resp.status_code == 200:
@@ -351,7 +358,7 @@ async def call_ai_completion(
     raise RuntimeError(last_error)
 
 
-def _encode_pil_for_vision(im: Image.Image, max_edge: int = 1280) -> str:
+def _encode_pil_for_vision(im: Image.Image, max_edge: int = 1280, quality: int = 82) -> str:
     """Resize and JPEG-encode an image cleanly within AI payload limits."""
     work = ImageOps.exif_transpose(im)
     if work.mode != "RGB":
@@ -368,7 +375,7 @@ def _encode_pil_for_vision(im: Image.Image, max_edge: int = 1280) -> str:
         scale = max_edge / float(longest)
         work = work.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    work.save(buf, format="JPEG", quality=82, optimize=True)
+    work.save(buf, format="JPEG", quality=quality, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
 
@@ -381,18 +388,21 @@ async def extract_pages_hybrid(
     gemini_key: str | None = None,
     ollama_url: str | None = None,
     ollama_model: str | None = None,
-    max_vision_pages: int = 10,
+    max_vision_pages: int = 24,
     force_vision: bool = False,
+    page_range: str | None = None,
 ) -> dict[str, Any]:
     """Extract clean per-page text & visual descriptions from PDFs and/or raw images."""
     pages_out: list[dict[str, Any]] = []
     vision_queue: list[dict[str, Any]] = []
     used_providers: list[str] = []
     used_models: list[str] = []
+    total_source_pages = 0
 
     for p in paths:
         ext = p.suffix.lower()
         if ext in _IMAGE_EXTS:
+            total_source_pages += 1
             if len(vision_queue) < max_vision_pages:
                 with Image.open(p) as im:
                     page_num = len(pages_out) + 1
@@ -402,20 +412,28 @@ async def extract_pages_hybrid(
             with pymupdf.open(p) as doc:
                 if doc.needs_pass:
                     raise ValueError(f"PDF '{p.name}' is password-protected. Unlock it first.")
-                for _idx, page in enumerate(doc):
+                total_source_pages += len(doc)
+                target_indices = list(dict.fromkeys(parse_page_ranges(page_range, len(doc))))
+                dense_multi = len(target_indices) > 2
+                render_dpi = 115 if dense_multi else 135
+                edge_limit = 1080 if dense_multi else 1280
+                jpeg_q = 78 if dense_multi else 82
+
+                for idx in target_indices:
+                    page = doc[idx]
                     raw_txt = (page.get_text("text") or "").strip()
-                    pno = len(pages_out) + 1
+                    pno = idx + 1 if len(paths) == 1 else len(pages_out) + 1
                     needs_scan_ai = force_vision or len(raw_txt) < 40
                     if needs_scan_ai and len(vision_queue) < max_vision_pages:
-                        pix = page.get_pixmap(dpi=135, alpha=False)
+                        pix = page.get_pixmap(dpi=render_dpi, alpha=False)
                         with Image.frombytes("RGB", [pix.width, pix.height], pix.samples) as im:
                             vision_queue.append({
                                 "page": pno,
                                 "source": p.name,
-                                "data_url": _encode_pil_for_vision(im),
+                                "data_url": _encode_pil_for_vision(im, max_edge=edge_limit, quality=jpeg_q),
                             })
                         pages_out.append({"page": pno, "source": p.name, "text": raw_txt, "is_vision": True})
-                    else:
+                    elif not needs_scan_ai:
                         pages_out.append({"page": pno, "source": p.name, "text": raw_txt, "is_vision": False})
         else:
             raise ValueError(f"Unsupported file type '{ext}'. Upload PDF or image files (JPG/PNG/WebP).")
@@ -432,7 +450,7 @@ async def extract_pages_hybrid(
             allow_ollama_auto=True,
         )
         batch_size = 3 if candidates[0][0] == "gemini" else 1
-        max_concurrency = 2 if candidates[0][0] == "gemini" else 1
+        max_concurrency = 4 if candidates[0][0] == "gemini" else 1
         page_lookup = {entry["page"]: entry for entry in pages_out}
         batches = [vision_queue[start : start + batch_size] for start in range(0, len(vision_queue), batch_size)]
         sem = asyncio.Semaphore(max_concurrency)
@@ -495,6 +513,7 @@ async def extract_pages_hybrid(
     return {
         "pages": pages_out,
         "vision_pages_processed": len(vision_queue),
+        "total_source_pages": total_source_pages,
         "providers_used": sorted(set(used_providers)),
         "models_used": sorted(set(used_models)),
     }
@@ -530,23 +549,22 @@ def _rank_relevant_pages(pages: list[dict[str, Any]], query: str, top_k: int = 6
     return "\n\n".join(parts)
 
 
-def _collapse_pages_text(pages: list[dict[str, Any]], max_chars: int = 16000) -> str:
-    """Join extracted pages cleanly within context/TPM guardrails."""
+def _collapse_pages_text(pages: list[dict[str, Any]], max_chars: int = 24000) -> str:
+    """Join extracted pages evenly within context/TPM guardrails."""
+    non_empty = [(p, (p.get("text") or "").strip()) for p in pages if (p.get("text") or "").strip()]
+    if not non_empty:
+        return ""
+    blocks = [f"### Page {p['page']}\n{txt}" for p, txt in non_empty]
+    joined = "\n\n".join(blocks)
+    if len(joined) <= max_chars:
+        return joined
+
+    per_page = max(320, (max_chars - 24 * len(non_empty)) // len(non_empty))
     parts: list[str] = []
-    total = 0
-    for p in pages:
-        txt = (p.get("text") or "").strip()
-        if not txt:
-            continue
-        block = f"### Page {p['page']}\n{txt}"
-        if total + len(block) > max_chars:
-            remaining = max(0, max_chars - total)
-            if remaining > 200:
-                parts.append(block[:remaining] + "\n...[truncated for token limit]")
-            break
-        parts.append(block)
-        total += len(block)
-    return "\n\n".join(parts)
+    for p, txt in non_empty:
+        body = txt if len(txt) <= per_page else txt[:per_page].rstrip() + "..."
+        parts.append(f"### Page {p['page']}\n{body}")
+    return "\n\n".join(parts)[:max_chars]
 
 
 async def analyze_concept_structured(
@@ -560,7 +578,8 @@ async def analyze_concept_structured(
     ollama_model: str | None = None,
 ) -> dict[str, Any]:
     """Turn extracted image/PDF notes into analyzed, export-ready structured JSON."""
-    combined = _collapse_pages_text(pages, max_chars=15000)
+    is_groq = (provider or "").strip().lower() == "groq"
+    combined = _collapse_pages_text(pages, max_chars=14000 if is_groq else 24000)
     if not combined.strip():
         raise ValueError("No text or visual content could be extracted from the uploaded file(s).")
 
@@ -606,7 +625,7 @@ EXTRACTED CONTENT:
         gemini_key=gemini_key,
         ollama_url=ollama_url,
         ollama_model=ollama_model,
-        max_tokens=3400,
+        max_tokens=3200 if is_groq else (4400 if len(pages) > 10 else 3400),
     )
     concept = _extract_json_object(res["content"])
     concept.setdefault("title", "AI Concept Analysis")

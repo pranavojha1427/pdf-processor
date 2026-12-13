@@ -56,6 +56,7 @@ async def ai_analyze_endpoint(
     history_json: str = Form(default="[]"),
     cached_pages_json: str | None = Form(default=None),
     force_vision: bool = Form(default=False),
+    page_range: str = Form(default=""),
     x_groq_key: str | None = Header(default=None),
     x_gemini_key: str | None = Header(default=None),
     x_ollama_url: str | None = Header(default=None),
@@ -64,7 +65,7 @@ async def ai_analyze_endpoint(
     """Run AI Vision/Text analysis, Q&A, summary, translation, or quiz generation."""
     try:
         # Verify keys / provider readiness up front before scanning large PDFs or images
-        ai_engine.resolve_ai_candidates(
+        candidates = ai_engine.resolve_ai_candidates(
             provider,
             groq_key=x_groq_key,
             gemini_key=x_gemini_key,
@@ -74,8 +75,10 @@ async def ai_analyze_endpoint(
 
         pages: list[dict[str, Any]]
         vision_pages_processed = 0
+        total_source_pages = 0
         if cached_pages_json and cached_pages_json.strip():
             pages = json.loads(cached_pages_json)
+            total_source_pages = len(pages)
         else:
             if not files:
                 raise ValueError("Please upload at least one PDF or image file.")
@@ -85,6 +88,8 @@ async def ai_analyze_endpoint(
                 for i, f in enumerate(files)
             ]
             is_concept_task = task in ("concept", "assistant")
+            primary_prov = candidates[0][0]
+            vision_cap = (24 if is_concept_task else 16) if primary_prov == "gemini" else (10 if is_concept_task else 8)
             extracted = await ai_engine.extract_pages_hybrid(
                 saved,
                 provider=provider,
@@ -92,11 +97,13 @@ async def ai_analyze_endpoint(
                 gemini_key=x_gemini_key,
                 ollama_url=x_ollama_url,
                 ollama_model=x_ollama_model,
-                max_vision_pages=10 if is_concept_task else 8,
+                max_vision_pages=vision_cap,
                 force_vision=force_vision or (task == "concept"),
+                page_range=page_range,
             )
             pages = extracted["pages"]
             vision_pages_processed = extracted["vision_pages_processed"]
+            total_source_pages = extracted.get("total_source_pages") or len(pages)
 
         kwargs = {
             "provider": provider,
@@ -137,6 +144,7 @@ async def ai_analyze_endpoint(
 
         res["markdown"] = ai_export.format_analysis_markdown(res["analysis"])
         res["vision_pages_processed"] = vision_pages_processed
+        res["total_source_pages"] = total_source_pages
         return res
     except Exception as exc:
         raise_mapped_error(exc)

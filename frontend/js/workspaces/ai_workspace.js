@@ -102,6 +102,10 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
               : "e.g. Extract key decisions, summarize into executive slides, or rewrite clearly..."
           }"></textarea>
         </div>
+        <div class="form-field">
+          <label class="form-label" for="ai-page-range">Pages to Analyze (optional PDF range)</label>
+          <input class="input" id="ai-page-range" placeholder="All (up to 24 scans), or e.g. 1-12" />
+        </div>
         ${
           mode === "concept"
             ? `<label class="checkbox-row"><input type="checkbox" id="ai-force-vision" checked /><span>Analyze page visuals, handwriting &amp; diagrams</span></label>`
@@ -518,7 +522,7 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
             <h2 style="margin:4px 0 4px;">${escapeHtml(a.title || "AI Result")}</h2>
             ${a.subtitle ? `<p style="margin:0;color:var(--text-muted);font-size:13.5px;">${escapeHtml(a.subtitle)}</p>` : ""}
           </div>
-          <span class="badge badge-free">${escapeHtml((resp.provider || "ai").toUpperCase())} &middot; ${escapeHtml(resp.model || "")}</span>
+          <span class="badge badge-free">${resp.vision_pages_processed ? `${resp.vision_pages_processed}${resp.total_source_pages ? `/${resp.total_source_pages}` : ""}p &middot; ` : ""}${escapeHtml((resp.provider || "ai").toUpperCase())} &middot; ${escapeHtml(resp.model || "")}</span>
         </div>
 
         ${exportBarHtml}
@@ -570,6 +574,9 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
 
         const instrEl = sidebar.querySelector("#ai-instructions");
         if (instrEl?.value) fd.append("instructions", instrEl.value);
+
+        const rangeEl = sidebar.querySelector("#ai-page-range");
+        if (rangeEl?.value?.trim()) fd.append("page_range", rangeEl.value.trim());
 
         const visionEl = sidebar.querySelector("#ai-force-vision");
         if (visionEl) fd.append("force_vision", visionEl.checked ? "true" : "false");
