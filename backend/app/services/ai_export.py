@@ -37,7 +37,7 @@ def _split_math_tokens(text: str) -> list[tuple[str, str]]:
     clean = _normalize_math_unicode(text)
     pattern = re.compile(
         r"(?P<base>[A-Za-z0-9\u0391-\u03C9])_(?:\{(?P<sub_b>[^}]{1,12})\}|(?P<sub_s>[A-Za-z0-9,]{1,4})\b)"
-        r"|\^(?:\{(?P<sup_b>[^}]{1,12})\}|(?P<sup_s>[-+]?[A-Za-z0-9]{1,4})\b)"
+        r"|\^(?:\{(?P<sup_b>[^}]{1,12})\}|(?P<sup_s>[-+\u2212]?[A-Za-z0-9]{1,4})\b)"
     )
     tokens: list[tuple[str, str]] = []
     pos = 0

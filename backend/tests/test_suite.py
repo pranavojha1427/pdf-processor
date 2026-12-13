@@ -900,7 +900,7 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
                 {"type": "heading", "text": "1. (c) Collector-to-base bias circuit (β = 50, V_CC = 10V)"},
                 {"type": "label", "text": "Answer:"},
                 {"type": "diagram", "box_2d": [150, 120, 480, 880], "caption": "Collector-to-base bias circuit"},
-                {"type": "math", "text": "I_B = 4.67 × 10^-5 A = 46.5 μA, R_C = 2 kΩ"},
+                {"type": "math", "text": "I_B = 4.67 × 10^−5 A = 46.5 μA, R_C = 2 kΩ"},
                 {"type": "bullet", "text": "(i) Q-point stability factor S = 25.5"},
             ],
         }
@@ -1058,7 +1058,9 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             self.assertEqual(r_nb_docx.status_code, 200, r_nb_docx.text)
             with zipfile.ZipFile(io.BytesIO(r_nb_docx.content)) as zf:
                 self.assertIn("word/media/diag_1.png", zf.namelist())
-                self.assertIn("46.5 μA", zf.read("word/document.xml").decode("utf-8"))
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+                self.assertIn("46.5 μA", doc_xml)
+                self.assertIn('<w:vertAlign w:val="superscript"/>', doc_xml)
 
             r_nb_pptx = self.client.post(
                 "/api/ai/export",

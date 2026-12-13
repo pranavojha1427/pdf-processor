@@ -424,7 +424,7 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
       .replace(/([A-Za-z0-9\u0391-\u03C9])_\{([^}]{1,12})\}/g, "$1<sub>$2</sub>")
       .replace(/([A-Za-z\u0391-\u03C9])_([A-Za-z0-9,]{1,4})\b/g, "$1<sub>$2</sub>")
       .replace(/\^\{([^}]{1,12})\}/g, "<sup>$1</sup>")
-      .replace(/\^([-+]?[A-Za-z0-9]{1,4})\b/g, "<sup>$1</sup>");
+      .replace(/\^([-+\u2212]?[A-Za-z0-9]{1,4})\b/g, "<sup>$1</sup>");
   }
 
   async function runExportFormat(fmt, triggerBtn = null) {
