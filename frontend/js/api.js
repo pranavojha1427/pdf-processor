@@ -233,6 +233,16 @@ async function prepareFormSubmission(formData, onProgress = null) {
     throw new Error(`Upload size (${formatBytes(totalBytes)}) exceeds maximum supported limit of ${Math.round(maxBytes / (1024 * 1024))} MB.`);
   }
 
+  // Verify browser File handles still exist on disk before serializing FormData (prevents opaque ERR_FILE_NOT_FOUND -> "Failed to fetch")
+  for (const [, val] of fileEntries) {
+    try {
+      await val.slice(0, 1).arrayBuffer();
+    } catch (_) {
+      const label = val.name || "selected file";
+      throw new Error(`File "${label}" is no longer readable (it may have been moved, deleted, or expired). Please re-select it and try again.`);
+    }
+  }
+
   const useRelay = isCloudRuntime(caps) && caps?.runtime?.blob_relay && totalBytes > CLOUD_DIRECT_LIMIT;
   if (!useRelay) {
     return { body: formData, headers: {}, usedRelay: false };
@@ -328,13 +338,30 @@ export async function postFormForDownload(endpoint, formData, { timeoutMs = 2600
   };
 }
 
-export async function postFormJson(endpoint, formData, { onProgress = null, extraHeaders = {} } = {}) {
+export async function postFormJson(endpoint, formData, { timeoutMs = 280000, onProgress = null, extraHeaders = {} } = {}) {
   const prep = await prepareFormSubmission(formData, onProgress);
-  const res = await fetch(endpoint, {
-    method: "POST",
-    body: prep.body,
-    headers: { ...prep.headers, ...extraHeaders },
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      body: prep.body,
+      headers: { ...prep.headers, ...extraHeaders },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error("Request timed out while waiting for the server. Try fewer pages at once.");
+    }
+    const msg = String(err?.message || "");
+    if (msg.toLowerCase().includes("failed to fetch")) {
+      throw new Error("Connection interrupted before the server responded. Re-check your selected file or internet connection and try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
   return data;

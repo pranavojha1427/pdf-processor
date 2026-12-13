@@ -432,10 +432,12 @@ async def extract_pages_hybrid(
             allow_ollama_auto=True,
         )
         batch_size = 3 if candidates[0][0] == "gemini" else 1
+        max_concurrency = 2 if candidates[0][0] == "gemini" else 1
         page_lookup = {entry["page"]: entry for entry in pages_out}
+        batches = [vision_queue[start : start + batch_size] for start in range(0, len(vision_queue), batch_size)]
+        sem = asyncio.Semaphore(max_concurrency)
 
-        for start in range(0, len(vision_queue), batch_size):
-            batch = vision_queue[start : start + batch_size]
+        async def _run_vision_batch(batch: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
             page_labels = ", ".join(f"Page {item['page']}" for item in batch)
             content_parts: list[dict[str, Any]] = [
                 {
@@ -450,17 +452,22 @@ async def extract_pages_hybrid(
             for item in batch:
                 content_parts.append({"type": "image_url", "image_url": {"url": item["data_url"]}})
 
-            res = await call_ai_completion(
-                [{"role": "user", "content": content_parts}],
-                provider=provider,
-                needs_vision=True,
-                groq_key=groq_key,
-                gemini_key=gemini_key,
-                ollama_url=ollama_url,
-                ollama_model=ollama_model,
-                max_tokens=2600,
-                temperature=0.15,
-            )
+            async with sem:
+                res = await call_ai_completion(
+                    [{"role": "user", "content": content_parts}],
+                    provider=provider,
+                    needs_vision=True,
+                    groq_key=groq_key,
+                    gemini_key=gemini_key,
+                    ollama_url=ollama_url,
+                    ollama_model=ollama_model,
+                    max_tokens=2600,
+                    temperature=0.15,
+                )
+            return batch, res
+
+        batch_results = await asyncio.gather(*(_run_vision_batch(b) for b in batches))
+        for batch, res in batch_results:
             used_providers.append(res["provider"])
             used_models.append(res["model"])
             txt = res["content"].strip()
