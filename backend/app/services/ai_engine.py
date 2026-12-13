@@ -97,26 +97,205 @@ def resolve_ai_candidates(
     return candidates
 
 
+_NOTEBOOK_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "document_title": {"type": "STRING"},
+        "subject_area": {"type": "STRING"},
+        "blocks": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "type": {"type": "STRING"},
+                    "text": {"type": "STRING"},
+                    "caption": {"type": "STRING"},
+                    "box_2d": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                    "headers": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "rows": {"type": "ARRAY", "items": {"type": "ARRAY", "items": {"type": "STRING"}}},
+                },
+                "required": ["type"],
+            },
+        },
+    },
+    "required": ["blocks"],
+}
+
+
+def _repair_json_strings(txt: str) -> str:
+    """Fix unescaped inner quotes, invalid escapes, and raw newlines inside LLM JSON strings."""
+    out: list[str] = []
+    in_str = False
+    esc = False
+    i = 0
+    n = len(txt)
+    while i < n:
+        ch = txt[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            i += 1
+            continue
+
+        if esc:
+            if ch in '"\\/bfnrtu':
+                out.append("\\" + ch)
+            else:
+                out.append("\\\\" + ch)
+            esc = False
+            i += 1
+            continue
+
+        if ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if ch == "\n":
+            out.append("\\n")
+            i += 1
+            continue
+        if ch == "\r":
+            i += 1
+            continue
+        if ch == "\t":
+            out.append("\\t")
+            i += 1
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n and txt[j] in " \t\r\n":
+                j += 1
+            if j >= n or txt[j] in (":", ",", "}", "]"):
+                out.append('"')
+                in_str = False
+            elif txt[j] == '"' and re.match(r'^"[^"\n]{1,40}"\s*:', txt[j:]):
+                out.append('",')
+                in_str = False
+            elif txt[j] == "{" and len(out) > 2:
+                out.append('",')
+                in_str = False
+            else:
+                out.append('\\"')
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+
+    if in_str:
+        out.append('"')
+    return "".join(out)
+
+
+def _close_truncated_json(cleaned: str) -> dict[str, Any] | None:
+    """Close truncated arrays/objects cleanly if output hit maxOutputTokens mid-stream."""
+    stack: list[str] = []
+    ins = False
+    es = False
+    last_safe = 0
+    for idx, ch in enumerate(cleaned):
+        if ins:
+            if es:
+                es = False
+            elif ch == "\\":
+                es = True
+            elif ch == '"':
+                ins = False
+            continue
+        if ch == '"':
+            ins = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
+            if len(stack) <= 2:
+                last_safe = idx + 1
+
+    candidates = [cleaned]
+    if last_safe > 10:
+        candidates.append(cleaned[:last_safe])
+
+    for cand in candidates:
+        t = re.sub(r",\s*$", "", cand.rstrip())
+        st: list[str] = []
+        ins2 = False
+        es2 = False
+        for c in t:
+            if ins2:
+                if es2:
+                    es2 = False
+                elif c == "\\":
+                    es2 = True
+                elif c == '"':
+                    ins2 = False
+            elif c == '"':
+                ins2 = True
+            elif c == "{":
+                st.append("}")
+            elif c == "[":
+                st.append("]")
+            elif c in ("}", "]") and st and st[-1] == c:
+                st.pop()
+        if ins2:
+            t += '"'
+        t = re.sub(r",\s*$", "", t) + "".join(reversed(st))
+        t = re.sub(r",\s*([}\]])", r"\1", t)
+        try:
+            parsed = json.loads(t)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Parse JSON safely from model output, stripping optional markdown fences."""
+    """Parse JSON safely from model output, repairing common missing-comma/quote/truncation issues."""
     txt = (raw_text or "").strip()
     if not txt:
         raise ValueError("AI provider returned an empty response.")
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", txt, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         txt = fence.group(1).strip()
+    else:
+        open_fence = re.search(r"```(?:json)?\s*(\{.*)", txt, flags=re.DOTALL | re.IGNORECASE)
+        if open_fence:
+            txt = open_fence.group(1).strip()
+
+    for cand in (txt,):
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(txt[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    core = txt[start:] if start != -1 else txt
+    cleaned = _repair_json_strings(core)
+    cleaned = re.sub(r'(\}|\]|"|true|false|null|-?\d+)[ \t]*\r?\n([ \t]*(?:"|\{|\[))', r"\1,\n\2", cleaned)
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
     try:
-        parsed = json.loads(txt)
+        parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
             return parsed
     except Exception:
         pass
-    start = txt.find("{")
-    end = txt.rfind("}")
-    if start != -1 and end > start:
-        parsed = json.loads(txt[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+
+    closed = _close_truncated_json(cleaned)
+    if closed is not None:
+        return closed
     raise ValueError("Could not parse structured JSON from AI response.")
 
 
@@ -126,6 +305,7 @@ def _messages_to_gemini_payload(
     temperature: float,
     max_tokens: int,
     json_mode: bool,
+    response_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert OpenAI-style messages into Gemini Native generateContent payload."""
     sys_parts: list[dict[str, str]] = []
@@ -165,6 +345,8 @@ def _messages_to_gemini_payload(
         payload["systemInstruction"] = {"parts": sys_parts}
     if json_mode:
         payload["generationConfig"]["responseMimeType"] = "application/json"
+        if response_schema:
+            payload["generationConfig"]["responseSchema"] = response_schema
     return payload
 
 
@@ -174,6 +356,7 @@ async def call_ai_completion(
     provider: str = "auto",
     needs_vision: bool = False,
     json_mode: bool = False,
+    response_schema: dict[str, Any] | None = None,
     groq_key: str | None = None,
     gemini_key: str | None = None,
     ollama_url: str | None = None,
@@ -204,12 +387,14 @@ async def call_ai_completion(
                     url = f"{GEMINI_NATIVE_BASE}/{model}:generateContent"
                     headers = {"x-goog-api-key": cred, "Content-Type": "application/json"}
                     use_json = json_mode
+                    use_schema = response_schema
                     for attempt in range(2):
                         payload = _messages_to_gemini_payload(
                             messages,
                             temperature=temperature,
                             max_tokens=max_tokens,
                             json_mode=use_json,
+                            response_schema=use_schema,
                         )
                         try:
                             resp = await client.post(url, headers=headers, json=payload)
@@ -251,8 +436,11 @@ async def call_ai_completion(
                         if resp.status_code == 429 and attempt < 1:
                             await asyncio.sleep(2.0)
                             continue
-                        if resp.status_code == 400 and use_json:
-                            use_json = False
+                        if resp.status_code == 400 and (use_schema or use_json):
+                            if use_schema:
+                                use_schema = None
+                            else:
+                                use_json = False
                             continue
                         break
 
@@ -1095,7 +1283,7 @@ async def transcribe_notebook_structured(
         raise ValueError("No readable pages or images found.")
 
     focus_extra = f"\nUser focus note: {instructions.strip()}" if instructions.strip() else ""
-    max_concurrency = 6 if primary_prov == "gemini" else 1
+    max_concurrency = 4 if primary_prov == "gemini" else 1
     sem = asyncio.Semaphore(max_concurrency)
 
     async def _transcribe_one(item: dict[str, Any]) -> dict[str, Any]:
@@ -1134,31 +1322,98 @@ CRITICAL RULES:
 3. For every hand-drawn circuit, schematic, waveform plot, graph, or block diagram, emit `{{"type": "diagram", "box_2d": [ymin, xmin, ymax, xmax], "caption": "..."}}` right where it belongs in reading order.
 4. `box_2d` MUST be 4 integers `[top, left, bottom, right]` in `0..1000` normalized page scale enclosing the complete drawing + its component/axis labels cleanly without capturing prose paragraphs.{focus_extra}"""
 
-        async with sem:
-            res = await call_ai_completion(
-                [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": item["data_url"]}},
-                        ],
-                    }
+        vision_msg = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": item["data_url"]}},
                 ],
-                provider=provider,
-                needs_vision=True,
-                json_mode=True,
-                groq_key=groq_key,
-                gemini_key=gemini_key,
-                ollama_url=ollama_url,
-                groq_model=None,
-                gemini_model=preferred_gemini,
-                ollama_model=ollama_model,
-                temperature=0.1,
-                max_tokens=3000,
-            )
+            }
+        ]
+        parsed: dict[str, Any] | None = None
+        res: dict[str, Any] | None = None
+        last_json_err = ""
 
-        parsed = _extract_json_object(res["content"])
+        async with sem:
+            # Attempt 1: Primary fast model with strict Gemini responseSchema
+            try:
+                res = await call_ai_completion(
+                    vision_msg,
+                    provider=provider,
+                    needs_vision=True,
+                    json_mode=True,
+                    response_schema=_NOTEBOOK_RESPONSE_SCHEMA,
+                    groq_key=groq_key,
+                    gemini_key=gemini_key,
+                    ollama_url=ollama_url,
+                    groq_model=None,
+                    gemini_model=preferred_gemini,
+                    ollama_model=ollama_model,
+                    temperature=0.1,
+                    max_tokens=4096,
+                )
+                parsed = _extract_json_object(res["content"])
+            except ValueError as jexc:
+                last_json_err = str(jexc)
+
+            # Attempt 2: Retry with alternate fast Gemini model / Groq if JSON still failed
+            if parsed is None:
+                alt_gemini = "gemini-3.1-flash-lite" if preferred_gemini == "gemini-3-flash-preview" else "gemini-3-flash-preview"
+                try:
+                    res = await call_ai_completion(
+                        vision_msg,
+                        provider=provider,
+                        needs_vision=True,
+                        json_mode=True,
+                        response_schema=_NOTEBOOK_RESPONSE_SCHEMA,
+                        groq_key=groq_key,
+                        gemini_key=gemini_key,
+                        ollama_url=ollama_url,
+                        gemini_model=alt_gemini,
+                        ollama_model=ollama_model,
+                        temperature=0.05,
+                        max_tokens=4096,
+                    )
+                    parsed = _extract_json_object(res["content"])
+                except Exception as jexc2:
+                    last_json_err = str(jexc2)
+
+            # Attempt 3: Plain-text Vision transcription fallback (guaranteed readable lines, never a parse error)
+            if parsed is None:
+                txt_prompt = (
+                    f"Transcribe Page {pno} completely and line-by-line in clean Unicode math notation "
+                    "(α β Ω μ π √ ≈ ∴ ⇒ − ° ≤ ≥ and I_B / V_CC / 10^-5). "
+                    "Do not return JSON, just clear line-by-line transcribed notes."
+                )
+                res = await call_ai_completion(
+                    [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": txt_prompt},
+                                {"type": "image_url", "image_url": {"url": item["data_url"]}},
+                            ],
+                        }
+                    ],
+                    provider=provider,
+                    needs_vision=True,
+                    json_mode=False,
+                    groq_key=groq_key,
+                    gemini_key=gemini_key,
+                    ollama_url=ollama_url,
+                    gemini_model="gemini-3.1-flash-lite" if primary_prov == "gemini" else None,
+                    ollama_model=ollama_model,
+                    temperature=0.1,
+                    max_tokens=3600,
+                )
+                lines = [ln.strip() for ln in res["content"].splitlines() if ln.strip()]
+                parsed = {
+                    "document_title": "",
+                    "subject_area": "",
+                    "blocks": [{"type": "text", "text": ln} for ln in lines]
+                    or [{"type": "note", "text": f"Page {pno}: no readable text extracted ({last_json_err})."}],
+                }
         raw_blocks = parsed.get("blocks") if isinstance(parsed.get("blocks"), list) else []
 
         # Lazily crop diagrams from sharp high-res image only when this page actually has diagrams

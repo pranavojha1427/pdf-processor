@@ -920,7 +920,10 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
                     for c in contents
                 )
                 if "box_2d" in prompt_txt:
-                    body_text = __import__("json").dumps(notebook_json)
+                    self.assertIn("responseSchema", (json or {}).get("generationConfig", {}))
+                    body_text = "NOT_VALID_JSON_AT_ALL" if "FORCE_JSON_FAIL" in prompt_txt else __import__("json").dumps(notebook_json)
+                elif "Do not return JSON" in prompt_txt:
+                    body_text = "Fallback line 1: V_o = 0\nFallback line 2: I_C = β I_B"
                 elif has_img:
                     body_text = "### Page 1\nContinuous Fourier Transform: F(w) = integral f(t) exp(-iwt) dt"
                 else:
@@ -1016,6 +1019,24 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
             self.assertIn("### Page 1", collapsed)
             self.assertIn("### Page 23", collapsed)
 
+            # Verify JSON repair handles missing comma at line 8 col 6, unescaped quotes/backslashes, and truncation
+            from backend.app.services.ai_engine import _extract_json_object
+            broken_comma = (
+                '{\n  "document_title": "Analog",\n  "subject_area": "ECE",\n  "blocks": [\n'
+                '    {\n      "type": "heading",\n      "text": "6. (a) Clipper circuit"\n'
+                '      "caption": "ok"\n    }\n  ]\n}'
+            )
+            repaired_1 = _extract_json_object(broken_comma)
+            self.assertEqual(repaired_1["blocks"][0]["text"], "6. (a) Clipper circuit")
+
+            broken_quote = '{"document_title": "Analog", "blocks": [{"type": "text", "text": "Use "ideal" diode and \\alpha = 0.98"}]}'
+            repaired_2 = _extract_json_object(broken_quote)
+            self.assertIn("ideal", repaired_2["blocks"][0]["text"])
+
+            broken_trunc = '{"document_title": "Analog", "blocks": [{"type": "heading", "text": "Q7"}, {"type": "math", "text": "V = I * R"}, {"type": "text", "text": "partial'
+            repaired_3 = _extract_json_object(broken_trunc)
+            self.assertGreaterEqual(len(repaired_3["blocks"]), 2)
+
             # Test Digital Notebook reconstruction (box_2d diagram ink isolation -> Ruled PDF + DOCX with inline diagram)
             diag_doc = pymupdf.open()
             dp = diag_doc.new_page(width=600, height=800)
@@ -1067,6 +1088,17 @@ class PdfSuiteEndToEndTests(unittest.TestCase):
                 json={"analysis": nb_analysis, "format": "pptx", "filename_stem": "analog_digital_notebook"},
             )
             self.assertEqual(r_nb_pptx.status_code, 200, r_nb_pptx.text)
+
+            # Verify Attempt 3 plain-text fallback recovers when all JSON attempts emit unparseable text
+            r_nb_fb = self.client.post(
+                "/api/ai/analyze",
+                files=[("files", ("fallback_note.pdf", diag_pdf, "application/pdf"))],
+                data={"task": "notebook", "provider": "gemini", "force_vision": "true", "instructions": "FORCE_JSON_FAIL"},
+                headers={"X-Gemini-Key": "AQ.mock_valid"},
+            )
+            self.assertEqual(r_nb_fb.status_code, 200, r_nb_fb.text)
+            fb_texts = [b.get("text", "") for b in r_nb_fb.json()["analysis"]["notebook_pages"][0]["blocks"]]
+            self.assertIn("Fallback line 1: V_o = 0", fb_texts)
 
         # 3. Export structured analysis cleanly to ALL target formats: PDF, DOCX, PPTX, PDF/A, XLSX, MD
         for fmt in ("pdf", "docx", "pptx", "pdfa", "xlsx", "md"):

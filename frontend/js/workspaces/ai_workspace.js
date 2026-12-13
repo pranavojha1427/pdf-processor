@@ -119,7 +119,7 @@ export function renderAiWorkspace(root, tool, capabilities, navigate) {
         </div>
         <div class="form-field">
           <label class="form-label" for="ai-page-range">Pages to Analyze (optional PDF range)</label>
-          <input class="input" id="ai-page-range" placeholder="All (up to 24 scans), or e.g. 1-12" />
+          <input class="input" id="ai-page-range" placeholder="All (up to 30 scans), or e.g. 1-12" />
         </div>
         ${
           mode === "concept"
