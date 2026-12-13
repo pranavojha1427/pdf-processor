@@ -302,91 +302,126 @@ def _build_story_html(data: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+_NOTEBOOK_BLOCK_CSS = """
+body { font-family: sans-serif; font-style: italic; font-size: 10.5pt; line-height: 18pt; color: #1b3668; margin: 0; }
+p { margin: 0; }
+.qhead { color: #1e293b; font-size: 10.8pt; font-weight: bold; }
+.ans { color: #1d4ed8; text-decoration: underline; }
+.mline { color: #1b3668; }
+.tline { color: #1b3668; }
+.bline { color: #1b3668; }
+.nline { color: #475569; font-size: 9.8pt; }
+table { width: 100%; border-collapse: collapse; margin: 0; font-size: 9.5pt; font-style: normal; }
+th { background-color: #eef2ff; color: #1e3a8a; padding: 4pt 6pt; text-align: left; border: 0.75pt solid #94a3b8; }
+td { padding: 4pt 6pt; border: 0.75pt solid #cbd5e1; color: #1e293b; vertical-align: top; }
+"""
+
+
 def _export_notebook_pdf(data: dict[str, Any], out_path: Path) -> Path:
-    """Render transcribed notebook pages with ruled lines, selectable Unicode math, and cleaned inline diagrams."""
+    """Render transcribed notebook pages block-by-block so MuPDF never overflows or drops pages."""
     paper_style = str(data.get("paper_style") or "ruled").strip().lower()
     is_ruled = paper_style != "clean"
     header_title = str(data.get("title") or "Digital Notebook").strip()[:72]
 
-    arch = pymupdf.Archive()
-    diag_counter = 0
-
-    body_parts: list[str] = [
-        """<!DOCTYPE html><html><head><meta charset="utf-8"/><style>
-        body { font-family: sans-serif; font-style: italic; font-size: 10.5pt; line-height: 20pt; color: #1b3668; margin: 0; }
-        p { margin: 0 0 2pt 0; }
-        .qhead { color: #1e293b; font-size: 10.8pt; font-weight: bold; }
-        .ans { color: #1d4ed8; text-decoration: underline; }
-        .mline { color: #1b3668; }
-        .tline { color: #1b3668; }
-        .bline { color: #1b3668; padding-left: 12pt; }
-        .nline { color: #475569; font-size: 9.8pt; }
-        .diag { text-align: center; padding-top: 4pt; padding-bottom: 4pt; }
-        table { width: 100%; border-collapse: collapse; margin: 6pt 0; font-size: 9.5pt; font-style: normal; }
-        th { background-color: #eef2ff; color: #1e3a8a; padding: 4pt 6pt; text-align: left; border: 0.75pt solid #94a3b8; }
-        td { padding: 4pt 6pt; border: 0.75pt solid #cbd5e1; color: #1e293b; vertical-align: top; }
-        </style></head><body>"""
-    ]
-
-    for pg in data.get("notebook_pages") or []:
-        for blk in pg.get("blocks") or []:
-            bt = str(blk.get("type") or "text").lower()
-            if bt == "diagram":
-                dec = _decode_png_data_url(blk.get("image_data_url", ""))
-                if dec:
-                    png_bytes, w, h = dec
-                    name = f"diag_{diag_counter}.png"
-                    diag_counter += 1
-                    arch.add(png_bytes, name)
-                    # Pass explicit integer pt dimensions instead of CSS max-* or break-inside:avoid so MuPDF never overflows off-page
-                    sc = min(390.0 / max(1, w), 220.0 / max(1, h), 1.0)
-                    w_pt = max(20, int(round(w * sc)))
-                    h_pt = max(20, int(round(h * sc)))
-                    body_parts.append(f'<div class="diag"><img src="{name}" width="{w_pt}" height="{h_pt}"/></div>')
-            elif bt == "table":
-                headers = [str(h).strip() for h in (blk.get("headers") or [])]
-                rows = blk.get("rows") or []
-                if headers:
-                    body_parts.append("<table><thead><tr>" + "".join(f"<th>{_format_math_html(h)}</th>" for h in headers) + "</tr></thead><tbody>")
-                    for r in rows:
-                        cells = "".join(f"<td>{_format_math_html(str(r[i])) if i < len(r) else ''}</td>" for i in range(len(headers)))
-                        body_parts.append(f"<tr>{cells}</tr>")
-                    body_parts.append("</tbody></table>")
-            else:
-                txt = str(blk.get("text") or "").strip()
-                if not txt:
-                    continue
-                fmt_txt = _format_math_html(txt)
-                if bt == "heading":
-                    body_parts.append(f'<p class="qhead">{fmt_txt}</p>')
-                elif bt == "label":
-                    body_parts.append(f'<p class="ans">{fmt_txt}</p>')
-                elif bt == "math":
-                    body_parts.append(f'<p class="mline">{fmt_txt}</p>')
-                elif bt == "bullet":
-                    body_parts.append(f'<p class="bline">{fmt_txt}</p>')
-                elif bt == "note":
-                    body_parts.append(f'<p class="nline">{fmt_txt}</p>')
-                else:
-                    body_parts.append(f'<p class="tline">{fmt_txt}</p>')
-
-    body_parts.append("</body></html>")
-    story = pymupdf.Story(html="".join(body_parts), archive=arch if diag_counter else None)
+    top_y, bottom_y = 52.0, 806.0
+    left_x, right_x = 58.0, 554.0
+    mediabox = pymupdf.paper_rect("a4")
     raw_buf = io.BytesIO()
     writer = pymupdf.DocumentWriter(raw_buf)
-    mediabox = pymupdf.paper_rect("a4")
-    where = pymupdf.Rect(58, 52, 554, 806)
-    try:
-        more = True
-        while more:
-            dev = writer.begin_page(mediabox)
-            more, _ = story.place(where)
-            story.draw(dev, None)
+
+    dev = None
+    cur_page_idx = -1
+    cur_y = top_y
+    pending_images: list[tuple[int, pymupdf.Rect, bytes]] = []
+
+    def _begin_new_page() -> None:
+        nonlocal dev, cur_page_idx, cur_y
+        if dev is not None:
             writer.end_page()
+        dev = writer.begin_page(mediabox)
+        cur_page_idx += 1
+        cur_y = top_y
+
+    _begin_new_page()
+    try:
+        for pg in data.get("notebook_pages") or []:
+            for blk in pg.get("blocks") or []:
+                bt = str(blk.get("type") or "text").lower()
+                if bt == "diagram":
+                    dec = _decode_png_data_url(blk.get("image_data_url", ""))
+                    if not dec:
+                        continue
+                    png_bytes, w, h = dec
+                    sc = min(390.0 / max(1, w), 220.0 / max(1, h), 1.0)
+                    w_pt = max(20.0, round(w * sc, 1))
+                    h_pt = max(20.0, round(h * sc, 1))
+                    if cur_y + h_pt + 10.0 > bottom_y and cur_y > top_y:
+                        _begin_new_page()
+                    x_img = (left_x + right_x - w_pt) / 2.0
+                    pending_images.append(
+                        (cur_page_idx, pymupdf.Rect(x_img, cur_y + 4.0, x_img + w_pt, cur_y + 4.0 + h_pt), png_bytes)
+                    )
+                    cur_y += h_pt + 10.0
+                    continue
+
+                if bt == "table":
+                    headers = [str(h).strip() for h in (blk.get("headers") or [])]
+                    rows = blk.get("rows") or []
+                    if not headers:
+                        continue
+                    html_snip = (
+                        "<table><thead><tr>"
+                        + "".join(f"<th>{_format_math_html(h)}</th>" for h in headers)
+                        + "</tr></thead><tbody>"
+                        + "".join(
+                            "<tr>"
+                            + "".join(
+                                f"<td>{_format_math_html(str(r[i])) if i < len(r) else ''}</td>"
+                                for i in range(len(headers))
+                            )
+                            + "</tr>"
+                            for r in rows
+                        )
+                        + "</tbody></table>"
+                    )
+                    x0 = left_x
+                else:
+                    txt = str(blk.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    cls = {
+                        "heading": "qhead",
+                        "label": "ans",
+                        "math": "mline",
+                        "bullet": "bline",
+                        "note": "nline",
+                    }.get(bt, "tline")
+                    html_snip = f'<p class="{cls}">{_format_math_html(txt)}</p>'
+                    x0 = left_x + (12.0 if bt == "bullet" else 0.0)
+
+                block_html = f"<!DOCTYPE html><html><head><meta charset='utf-8'/><style>{_NOTEBOOK_BLOCK_CSS}</style></head><body>{html_snip}</body></html>"
+                st = pymupdf.Story(html=block_html)
+                try:
+                    more_m, filled_m = st.place(pymupdf.Rect(x0, cur_y, right_x, bottom_y))
+                    if (more_m or float(filled_m[3]) > bottom_y) and cur_y > top_y:
+                        del st
+                        _begin_new_page()
+                        st = pymupdf.Story(html=block_html)
+                        more_m, filled_m = st.place(pymupdf.Rect(x0, cur_y, right_x, bottom_y))
+                    st.draw(dev, None)
+                    cur_y = float(filled_m[3]) + (4.0 if bt in ("heading", "table") else 2.5)
+                    while more_m:
+                        _begin_new_page()
+                        more_m, filled_m = st.place(pymupdf.Rect(x0, cur_y, right_x, bottom_y))
+                        st.draw(dev, None)
+                        cur_y = float(filled_m[3]) + 2.5
+                finally:
+                    del st
     finally:
+        if dev is not None:
+            writer.end_page()
         writer.close()
         del writer
-        del story
 
     with pymupdf.open(stream=raw_buf.getvalue(), filetype="pdf") as doc:
         for p_idx, page in enumerate(doc, start=1):
@@ -403,6 +438,9 @@ def _export_notebook_pdf(data: dict[str, Any], out_path: Path) -> Path:
             page.insert_text((58, 34), header_title, fontsize=9.5, color=(0.35, 0.42, 0.52))
             num_str = str(p_idx)
             page.insert_text((554 - len(num_str) * 6, 34), num_str, fontsize=9.5, color=(0.35, 0.42, 0.52))
+        for page_idx, rect, png_bytes in pending_images:
+            if 0 <= page_idx < len(doc):
+                doc[page_idx].insert_image(rect, stream=png_bytes)
         doc.save(str(out_path), garbage=3, deflate=True)
     return out_path
 

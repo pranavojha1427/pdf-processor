@@ -1410,7 +1410,7 @@ Return ONE strict JSON object:
   ]
 }}
 CRITICAL RULES:
-1. Transcribe EVERY question number verbatim (keep leading digits exact, e.g. 11) a), 12) b), 15) a), 16) a) — never drop digits or renumber), plus EVERY equation step, numerical calculation, and sentence completely — NEVER summarize or drop steps.
+1. Transcribe EVERY question number verbatim — look carefully in the left/top margin for faint question numbers (e.g. `1) a)`, `9) a)`, `10) a)`, `11) a)`, `12) b)`, `15) a)`, `16) a)`) and keep leading digits exact (do not drop digits or misread `1) a)` as `Da)`), plus EVERY equation step, numerical calculation, and sentence completely — NEVER summarize or drop steps.
 2. Put math/equations cleanly as separate `"math"` blocks line-by-line using pure Unicode math (`α β γ Δ θ φ ω Ω μ π √ ≈ ≃ ≤ ≥ ≠ ± × ÷ · → ⇒ ∴ ∵ ∠ ° ∞ −`, `a / b`, and `X_Y` / `X^Z`) — NEVER emit raw LaTeX backslashes like `\\frac`, `\\mu`, `\\times`, or `$...$`.
 3. For every hand-drawn circuit, schematic, waveform plot, graph, or block diagram, emit `{{"type": "diagram", "box_2d": [ymin, xmin, ymax, xmax], "caption": "..."}}` right where it belongs in reading order.
 4. `box_2d` MUST be 4 integers `[top, left, bottom, right]` in `0..1000` normalized page scale enclosing the complete drawing + its component/axis labels cleanly without capturing prose paragraphs.{focus_extra}"""
@@ -1598,7 +1598,12 @@ CRITICAL RULES:
             continue
 
         cand_title = (outcome["document_title"] or "").strip()
-        if not doc_title and len(cand_title) >= 4 and not cand_title.isdigit():
+        if (
+            not doc_title
+            and len(cand_title) >= 4
+            and not cand_title.isdigit()
+            and not re.match(r"^(?:page|pg|p)\.?\s*\d+$", cand_title, re.I)
+        ):
             doc_title = cand_title
         if not subject_area and outcome["subject_area"]:
             subject_area = outcome["subject_area"]
